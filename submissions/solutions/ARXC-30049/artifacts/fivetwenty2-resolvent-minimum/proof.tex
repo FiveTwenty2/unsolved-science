@@ -1,0 +1,141 @@
+\documentclass[12pt,letterpaper]{article}
+\usepackage[margin=0.85in,top=0.77in,bottom=0.78in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype,amsmath,amssymb,booktabs,xcolor}
+\usepackage[hidelinks]{hyperref}
+\hypersetup{pdftitle={Ten vertices are necessary and sufficient for two resolvent-centrality crossings}}
+\definecolor{ink}{HTML}{17394B}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{0.47em}
+\setlength{\abovedisplayskip}{6pt}
+\setlength{\belowdisplayskip}{6pt}
+\setlength{\abovedisplayshortskip}{4pt}
+\setlength{\belowdisplayshortskip}{4pt}
+\newcommand{\heading}[1]{\par\vspace{0.32em}{\large\sffamily\bfseries\color{ink}#1}\par\nobreak}
+\newcommand{\source}[2]{\href{#1}{\textcolor{ink}{\underline{#2}}}}
+\begin{document}
+{\LARGE\sffamily\bfseries\color{ink} Ten vertices are necessary and sufficient for\\[2pt]
+two resolvent-centrality crossings\par}
+
+Deniskin and Benzi found a ten-vertex graph in which two vertices exchange
+rank twice under resolvent centrality. They left open whether a smaller graph
+could do so. This exact computational proof establishes the minimum order of their
+Figure~2 example. \source{https://arxiv.org/pdf/2111.06944}{Original paper, pp.\ 12 and 15.}
+
+\heading{Theorem}
+Among finite simple undirected graphs, the smallest order admitting two vertices
+with distinct resolvent-centrality functions that agree at two distinct admissible
+positive parameters is ten. The witnessing pair reverses its ordering at both
+parameters. The lower bound includes disconnected graphs.
+
+\heading{When two vertices agree}
+Let \(A\) be the adjacency matrix, \(\rho\) its spectral radius and
+\(R_i(\alpha)=[(I-\alpha A)^{-1}]_{ii}\), for \(\alpha>0\) with
+\(\alpha\rho<1\). Write \(p(s)=\det(sI-A)\) and
+\(p_i(s)=\det(sI-A_{-i})\), where \(A_{-i}\) deletes row and column \(i\).
+For \(s=1/\alpha>\rho\), the cofactor formula gives
+\[
+ R_i(1/s)-R_j(1/s)=\frac{s\,[p_i(s)-p_j(s)]}{p(s)}.
+\]
+All eigenvalues of \(A\) are real and at most \(\rho\), so \(p(s)>0\) there.
+For \(p_i\ne p_j\), distinct admissible ties correspond bijectively to distinct
+real roots of \(p_i-p_j\) strictly above \(\rho\). A simple root gives a
+rank reversal.
+
+\heading{A graph attaining the bound}
+Use the vertex numbering of Figure~2. The table gives the higher-numbered
+neighbors of each vertex and hence lists each edge once.
+\begin{center}
+\small
+\begin{tabular}{@{}r@{\qquad}l@{\hspace{2.0em}}r@{\qquad}l@{}}
+\toprule
+Vertex & Higher neighbors & Vertex & Higher neighbors \\
+\midrule
+1 & 7, 8, 9, 10 & 6 & 9, 10 \\
+2 & 7, 8, 9, 10 & 7 & 10 \\
+3 & 7, 8        & 8 & none \\
+4 & 8, 9        & 9 & none \\
+5 & 9, 10       & 10 & none \\
+\bottomrule
+\end{tabular}
+\end{center}
+Direct determinant expansion gives
+\[
+ p_4(s)-p_3(s)=s^2(s-4)(s^2-4s-2).
+\]
+For \(v=(10,10,5,5,5,5,9,8,9,10)^{\mathsf T}\), the vector
+\(4v-Av=(4,4,3,3,1,1,1,2,1,1)^{\mathsf T}\) is strictly positive.
+The maximum row sum of \(\operatorname{diag}(v)^{-1}A\operatorname{diag}(v)\)
+is therefore less than four, proving \(\rho<4\). The two positive roots
+\(4\) and \(2+\sqrt6\) are simple and admissible. Thus the exact crossings
+are \(\alpha=(\sqrt6-2)/2\) and \(\alpha=1/4\).
+
+\newpage
+\heading{Excluding all smaller graphs}
+The input consists of Brendan McKay's graph6 catalogs of all unlabeled simple
+graphs, including disconnected graphs. Isomorphisms permute the vertex
+functions, so one representative per isomorphism class suffices. Orders zero
+and one have no vertex pair. For orders two through nine the input counts
+are as follows. \source{https://users.cecs.anu.edu.au/~bdm/data/graphs.html}{McKay's graph catalog.}
+\begin{center}
+\small
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+Order & 2 & 3 & 4 & 5 & 6 & 7 & 8 & 9 \\
+\midrule
+Graphs & 2 & 4 & 11 & 34 & 156 & 1,044 & 12,346 & 274,668 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\textbf{Construct the integer polynomials.}
+For each graph, start with \(M_0=I\). For \(1\le k<n\) use the
+Faddeev--LeVerrier recurrence
+\[
+    C_k=A M_{k-1},\qquad
+    M_k=C_k-\frac{\operatorname{tr}(C_k)}{k}\,I.
+\]
+Then \(\operatorname{adj}(sI-A)=\sum_{k=0}^{n-1} M_k s^{n-1-k}\). Thus the
+\(i\)th diagonal entry supplies \(p_i\), and each unordered vertex pair gives
+\(d=p_i-p_j\). A zero polynomial means the two functions coincide identically.
+
+\textbf{Screen by a rigorous root bound.}
+Set \(h=\lfloor 2|E|/n\rfloor\). The Rayleigh quotient of the all-ones vector
+gives \(h\le\rho\), including for disconnected graphs. Every root of \(d\)
+above \(\rho\) therefore becomes a positive root of \(d(x+h)\). By Descartes'
+rule of signs the number of such roots, counted with multiplicity, is at most
+the number of sign changes among its nonzero coefficients. A bound of zero or
+one rules out the pair.
+
+\textbf{Isolate the remaining roots.}
+For every surviving pair, rebuild its adjacency matrix and compute \(p,p_i,p_j\)
+directly by characteristic-polynomial calculations. Joint exact real-root
+isolation of \(p\) and \(d=p_i-p_j\) orders their distinct roots and identifies
+which polynomial vanishes at each one. Count the roots of \(d\) strictly larger
+than the greatest root of \(p\), which equals \(\rho\) for a nonnegative symmetric
+matrix. A root shared at \(\rho\) is outside the parameter interval.
+
+\begin{center}
+\small
+\begin{tabular}{@{}lr@{}}
+\toprule
+Exact census & Count \\
+\midrule
+Graphs examined & 288,265 \\
+Unordered vertex pairs examined & 10,258,420 \\
+\quad Identically tied pairs & 322,857 \\
+\quad Pairs eliminated by the Descartes bound & 9,933,809 \\
+\quad Remaining pairs with zero admissible roots & 1,629 \\
+\quad Remaining pairs with one admissible root & 125 \\
+\quad Remaining pairs with two or more admissible roots & 0 \\
+\bottomrule
+\end{tabular}
+\end{center}
+The final three rows account for all 1,754 pairs sent to exact root isolation.
+Every smaller graph is thereby excluded, completing the proof. \hfill\(\square\)
+
+{\small\emph{Reproducibility.} The companion files \texttt{screen.cpp} and
+\texttt{certify.py} implement the two stages on McKay's input. The latter also
+checks the ten-vertex certificate. This computational proof has not undergone
+peer review.}
+\end{document}

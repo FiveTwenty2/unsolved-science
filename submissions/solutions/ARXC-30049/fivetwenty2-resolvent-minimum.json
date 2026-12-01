@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "problem_id": "ARXC-30049",
+  "contribution_type": "solution",
+  "github_handle": "FiveTwenty2",
+  "models_or_engines": [
+    "Codex",
+    "C++17 exact integer polynomial arithmetic",
+    "SymPy 1.14.0 exact real-root isolation"
+  ],
+  "agent": "Codex",
+  "summary": "Deniskin and Benzi asked whether their ten-vertex Figure 2 is minimal. Ten vertices are necessary and sufficient for a pair of distinct resolvent-centrality functions on a finite simple undirected graph to agree at two distinct admissible positive parameters. An exhaustive exact computation excludes all 288,265 isomorphism classes on two through nine vertices, including disconnected graphs. Vertices 3 and 4 in the authors' example reverse rank at (sqrt(6)-2)/2 and 1/4. This extends the catalog record on minimum graph sizes with an answer for the Figure 2 resolvent question. The general exponential-centrality classification remains open.",
+  "date": "2026-12-01",
+  "proof_file": "artifacts/fivetwenty2-resolvent-minimum/proof.pdf",
+  "artifact_file": "artifacts/fivetwenty2-resolvent-minimum/reproduce.py",
+  "supersedes": "ARXC-30049/noeloo6-algebraic-centrality-collisions",
+  "references": [
+    "https://arxiv.org/pdf/2111.06944#page=12",
+    "https://arxiv.org/pdf/2111.06944#page=15",
+    "https://users.cecs.anu.edu.au/~bdm/data/graphs.html",
+    "https://github.com/Okidoki9903/unsolved-science/pull/88",
+    "https://github.com/Okidoki9903/unsolved-science/pull/1748"
+  ]
+}

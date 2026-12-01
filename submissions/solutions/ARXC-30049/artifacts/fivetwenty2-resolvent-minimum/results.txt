@@ -1,0 +1,4 @@
+graphs=288265 pairs=10258420 identically_tied=322857 unresolved=1754
+Ten-vertex witness verified.
+Residual pairs by number of distinct admissible roots: [(0, 1629), (1, 125)]
+Verified minimum: 10 vertices.
