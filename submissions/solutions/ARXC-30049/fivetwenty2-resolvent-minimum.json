@@ -6,10 +6,11 @@
   "models_or_engines": [
     "Codex",
     "C++17 exact integer polynomial arithmetic",
-    "SymPy 1.14.0 exact real-root isolation"
+    "SymPy 1.14.0 exact real-root isolation",
+    "Lean 4.36.0 with Mathlib 4.36.0"
   ],
   "agent": "Codex",
-  "summary": "Deniskin and Benzi asked whether their ten-vertex Figure 2 is minimal. Ten vertices are necessary and sufficient for a pair of distinct resolvent-centrality functions on a finite simple undirected graph to agree at two distinct admissible positive parameters. An exhaustive exact computation excludes all 288,265 isomorphism classes on two through nine vertices, including disconnected graphs. Vertices 3 and 4 in the authors' example reverse rank at (sqrt(6)-2)/2 and 1/4. This extends the catalog record on minimum graph sizes with an answer for the Figure 2 resolvent question. The general exponential-centrality classification remains open.",
+  "summary": "Deniskin and Benzi asked whether their ten-vertex Figure 2 is minimal. Ten vertices are necessary and sufficient for a pair of distinct resolvent-centrality functions on a finite simple undirected graph to agree at two distinct admissible positive parameters. An exhaustive exact computation excludes all 288,265 isomorphism classes on two through nine vertices, including disconnected graphs. Vertices 3 and 4 in the authors' example reverse rank at (sqrt(6)-2)/2 and 1/4. This extends the catalog record on minimum graph sizes with an answer for the Figure 2 resolvent question. The general exponential-centrality classification remains open. Companion Lean files check the ten-vertex witness directly using the inverse matrix and spectral radius, and prove the lower bound through five vertices. The full lower bound is supplied in the computational proof PDF.",
   "date": "2026-12-01",
   "proof_file": "artifacts/fivetwenty2-resolvent-minimum/proof.pdf",
   "artifact_file": "artifacts/fivetwenty2-resolvent-minimum/reproduce.py",
