@@ -19288,8 +19288,143 @@ namespace Resolvent.Trace
 set_option maxRecDepth 1000000
 set_option maxHeartbeats 0
 def records : Array CoreTrace := Compact.B0 ++ Compact.B1 ++ Compact.B2 ++ Compact.B3 ++ Compact.B4 ++ Compact.B5 ++ Compact.B6 ++ Compact.B7 ++ Compact.B8 ++ Compact.B9 ++ Compact.B10 ++ Compact.B11 ++ Compact.B12 ++ Compact.B13 ++ Compact.B14 ++ Compact.B15 ++ Compact.B16 ++ Compact.B17 ++ Compact.B18 ++ Compact.B19 ++ Compact.B20 ++ Compact.B21 ++ Compact.B22 ++ Compact.B23 ++ Compact.B24 ++ Compact.B25 ++ Compact.B26 ++ Compact.B27 ++ Compact.B28 ++ Compact.B29 ++ Compact.B30 ++ Compact.B31 ++ Compact.B32 ++ Compact.B33 ++ Compact.B34 ++ Compact.B35 ++ Compact.B36 ++ Compact.B37 ++ Compact.B38 ++ Compact.B39 ++ Compact.B40 ++ Compact.B41 ++ Compact.B42 ++ Compact.B43 ++ Compact.B44 ++ Compact.B45 ++ Compact.B46 ++ Compact.B47 ++ Compact.B48 ++ Compact.B49 ++ Compact.B50 ++ Compact.B51 ++ Compact.B52 ++ Compact.B53 ++ Compact.B54 ++ Compact.B55 ++ Compact.B56 ++ Compact.B57 ++ Compact.B58 ++ Compact.B59 ++ Compact.B60 ++ Compact.B61 ++ Compact.B62 ++ Compact.B63 ++ Compact.B64 ++ Compact.B65
+section
+private def keys0 : List Nat := [0,32768,98304,229376,491520,1015808,2064384,66560,197632,459776,984064,1082368,99328,1147904,230400,1278976]
+private def keys0_eq : Compact.B0.toList.map (fun x : CoreTrace => x.first.core) = keys0 := by rfl
+private def keys1 : List Nat := [492544,1541120,1016832,2065408,396288,1444864,920576,1969152,1215488,429056,1477632,953344,2001920,101376,1149952,232448]
+private def keys1_eq : Compact.B1.toList.map (fun x : CoreTrace => x.first.core) = keys1 := by rfl
+private def keys2 : List Nat := [1281024,494592,1543168,1018880,2067456,826368,1874944,367616,1416192,891904,1940480,236544,1285120,498688,1547264,1022976]
+private def keys2_eq : Compact.B2.toList.map (fun x : CoreTrace => x.first.core) = keys2 := by rfl
+private def keys3 : List Nat := [2071552,769024,1817600,506880,1555456,1031168,2079744,1047552,2096128,133184,395328,559168,165952,690240,428096,952384]
+private def keys3_eq : Compact.B3.toList.map (fun x : CoreTrace => x.first.core) = keys3 := by rfl
+private def keys4 : List Nat := [100416,624704,1673280,231488,755776,1804352,493632,1017920,2066496,1382464,202816,1251392,464960,1513536,563264,1611840]
+private def keys4_eq : Compact.B4.toList.map (fun x : CoreTrace => x.first.core) = keys4 := by rfl
+private def keys5 : List Nat := [301120,1349696,825408,1873984,104512,1153088,628800,1677376,366656,1415232,890944,1939520,235584,1284160,759872,1808448]
+private def keys5_eq : Compact.B5.toList.map (fun x : CoreTrace => x.first.core) = keys5 := by rfl
+private def keys6 : List Nat := [497728,1546304,1022016,2070592,473152,1521728,636992,1685568,243776,1292352,768064,1816640,505920,1554496,1030208,2078784]
+private def keys6_eq : Compact.B6.toList.map (fun x : CoreTrace => x.first.core) = keys6 := by rfl
+private def keys7 : List Nat := [476224,1623104,1688640,771136,1819712,508992,1033280,2081856,592960,724032,461888,986176,1215552,1477696,953408,1150016]
+private def keys7_eq : Compact.B7.toList.map (fun x : CoreTrace => x.first.core) = keys7 := by rfl
+private def keys8 : List Nat := [625728,1674304,232512,1281088,756800,1805376,494656,1543232,1018944,2067520,1756224,969792,2018368,1690688,773184,1821760]
+private def keys8_eq : Compact.B8.toList.map (fun x : CoreTrace => x.first.core) = keys8 := by rfl
+private def keys9 : List Nat := [511040,1559616,1035328,2083904,859200,1907776,728128,1776704,990272,2038848,1875008,1678400,1416256,891968,1940544,1285184]
+private def keys9_eq : Compact.B9.toList.map (fun x : CoreTrace => x.first.core) = keys9 := by rfl
+private def keys10 : List Nat := [760896,1809472,498752,1547328,1023040,2071616,908352,1956928,777280,1825856,1039424,2088000,998464,2047040,769088,1817664]
+private def keys10_eq : Compact.B10.toList.map (fun x : CoreTrace => x.first.core) = keys10 := by rfl
+private def keys11 : List Nat := [506944,1555520,1031232,2079808,1047616,2096192,929984,1618112,700608,1749184,962752,110784,635072,1683648,241856,766144]
+private def keys11_eq : Compact.B11.toList.map (fun x : CoreTrace => x.first.core) = keys11 := by rfl
+private def keys12 : List Nat := [1814720,504000,1028288,2076864,1765568,979136,1700032,782528,1831104,520384,1044672,2093248,1840320,922816,1643712,1905856]
+private def keys12_eq : Compact.B12.toList.map (fun x : CoreTrace => x.first.core) = keys12 := by rfl
+private def keys13 : List Nat := [201920,726208,1774784,464064,988352,2036928,1610944,1873088,693440,955584,1676480,890048,1938624,234688,758976,1807552]
+private def keys13_eq : Compact.B13.toList.map (fun x : CoreTrace => x.first.core) = keys13 := by rfl
+private def keys14 : List Nat := [496832,1021120,2069696,1791168,1004736,2053312,1889472,971968,1692864,906432,1955008,775360,1823936,513216,1037504,2086080]
+private def keys14_eq : Compact.B14.toList.map (fun x : CoreTrace => x.first.core) = keys14 := by rfl
+private def keys15 : List Nat := [931008,734400,472256,1520832,996544,2045120,1488064,963776,2012352,1684672,1291456,767168,1815744,505024,1553600,1029312]
+private def keys15_eq : Compact.B15.toList.map (fun x : CoreTrace => x.first.core) = keys15 := by rfl
+private def keys16 : List Nat := [2077888,2061504,2028736,1832128,521408,1569984,1045696,2094272,953536,625856,1674432,232640,756928,1805504,494784,1019072]
+private def keys16_eq : Compact.B16.toList.map (fun x : CoreTrace => x.first.core) = keys16 := by rfl
+private def keys17 : List Nat := [2067648,2018496,1690816,773312,1821888,511168,1035456,2084032,957632,2006208,629952,367808,1416384,892096,1940672,236736]
+private def keys17_eq : Compact.B17.toList.map (fun x : CoreTrace => x.first.core) = keys17 := by rfl
+private def keys18 : List Nat := [1285312,761024,1809600,498880,1547456,1023168,2071744,1957056,1825984,515264,1563840,1039552,2088128,507072,1555648,1031360]
+private def keys18_eq : Compact.B18.toList.map (fun x : CoreTrace => x.first.core) = keys18 := by rfl
+private def keys19 : List Nat := [2079936,1047744,2096320,1977792,1748416,961984,2010560,1682880,896448,765376,1813952,503232,1027520,2076096,2026944,1043904]
+private def keys19_eq : Compact.B19.toList.map (fun x : CoreTrace => x.first.core) = keys19 := by rfl
+private def keys20 : List Nat := [2092480,1875392,1678784,1940928,236992,761280,1809856,499136,1023424,2072000,1957312,1826240,1039808,2088384,900544,769472]
+private def keys20_eq : Compact.B20.toList.map (fun x : CoreTrace => x.first.core) = keys20 := by rfl
+private def keys21 : List Nat := [507328,1555904,1031616,2080192,2096576,1818560,507840,1032128,2080704,2097088,299144,102536,364680,888968,233608,495752]
+private def keys21_eq : Compact.B21.toList.map (fun x : CoreTrace => x.first.core) = keys21 := by rfl
+private def keys22 : List Nat := [1020040,2068616,599176,730248,1352840,435336,1483912,631944,369800,1418376,894088,1942664,763016,500872,1549448,1025160]
+private def keys22_eq : Compact.B22.toList.map (fun x : CoreTrace => x.first.core) = keys22 := by rfl
+private def keys23 : List Nat := [2073736,398472,595080,201864,726152,464008,988296,431240,1479816,1152136,627848,1676424,365704,889992,234632,1283208]
+private def keys23_eq : Compact.B23.toList.map (fun x : CoreTrace => x.first.core) = keys23 := by rfl
+private def keys24 : List Nat := [758920,1807496,496776,1545352,1021064,2069640,734344,1782920,1488008,1684616,1422472,898184,1946760,767112,1815688,504968]
+private def keys24_eq : Compact.B24.toList.map (fun x : CoreTrace => x.first.core) = keys24 := by rfl
+private def keys25 : List Nat := [1553544,1029256,2077832,1879176,961672,2010248,633992,1682568,1420424,896136,1944712,240776,765064,1813640,502920,1551496]
+private def keys25_eq : Compact.B25.toList.map (fun x : CoreTrace => x.first.core) = keys25 := by rfl
+private def keys26 : List Nat := [1027208,2075784,912520,1961096,1043592,2092168,924808,1973384,1514632,1875080,1481864,957576,2006152,1416328,892040,1940616]
+private def keys26_eq : Compact.B26.toList.map (fun x : CoreTrace => x.first.core) = keys26 := by rfl
+private def keys27 : List Nat := [1285256,498824,1547400,1023112,2071688,965768,2014344,900232,1948808,769160,1817736,507016,1555592,1031304,2079880,1047688]
+private def keys27_eq : Compact.B27.toList.map (fun x : CoreTrace => x.first.core) = keys27 := by rfl
+private def keys28 : List Nat := [2096264,727432,1776008,366984,891272,235912,760200,1808776,498056,1022344,2070920,1792392,1890696,1694088,907656,1956232]
+private def keys28_eq : Compact.B28.toList.map (fun x : CoreTrace => x.first.core) = keys28 := by rfl
+private def keys29 : List Nat := [776584,1825160,514440,1038728,2087304,1893768,1435016,910728,1959304,1303944,779656,1828232,517512,1566088,1041800,2090376]
+private def keys29_eq : Compact.B29.toList.map (fun x : CoreTrace => x.first.core) = keys29 := by rfl
+private def keys30 : List Nat := [1985928,1920392,1527176,1002888,2051464,1887624,1756552,1494408,970120,2018696,1691016,1428872,904584,1953160,1297800,1822088]
+private def keys30_eq : Compact.B30.toList.map (fun x : CoreTrace => x.first.core) = keys30 := by rfl
+private def keys31 : List Nat := [511368,1559944,1035656,2084232,830856,699784,1486216,961928,2010504,634248,1420680,896392,1944968,241032,765320,1813896]
+private def keys31_eq : Compact.B31.toList.map (fun x : CoreTrace => x.first.core) = keys31 := by rfl
+private def keys32 : List Nat := [503176,1551752,1027464,2076040,2026888,1961352,519560,1568136,1043848,2092424,728456,466312,1514888,990600,2039176,826760]
+private def keys32_eq : Compact.B32.toList.map (fun x : CoreTrace => x.first.core) = keys32 := by rfl
+private def keys33 : List Nat := [630152,1416584,892296,1940872,236936,1285512,761224,1809800,499080,1547656,1023368,2071944,2055560,1957256,1826184,515464]
+private def keys33_eq : Compact.B33.toList.map (fun x : CoreTrace => x.first.core) = keys33 := by rfl
+private def keys34 : List Nat := [1564040,1039752,2088328,507272,1555848,1031560,2080136,1047944,2096520,203336,1251912,1350216,825928,1874504,1153608,367176]
+private def keys34_eq : Compact.B34.toList.map (fun x : CoreTrace => x.first.core) = keys34 := by rfl
+private def keys35 : List Nat := [1415752,891464,1940040,1284680,498248,1546824,1022536,2071112,1893960,1959496,1041992,2090568,2027080,1961544,1044040,2092616]
+private def keys35_eq : Compact.B35.toList.map (fun x : CoreTrace => x.first.core) = keys35 := by rfl
+private def keys36 : List Nat := [1949256,1818184,1556040,1031752,2080328,1048136,2096712,633032,370888,895176,1943752,239816,764104,501960,1026248,2074824]
+private def keys36_eq : Compact.B36.toList.map (fun x : CoreTrace => x.first.core) = keys36 := by rfl
+private def keys37 : List Nat := [399560,727240,465096,989384,1218760,694472,432328,1480904,956616,1153224,628936,1677512,366792,1415368,891080,235720]
+private def keys37_eq : Compact.B37.toList.map (fun x : CoreTrace => x.first.core) = keys37 := by rfl
+private def keys38 : List Nat := [1284296,760008,1808584,497864,1546440,1022152,2070728,1521864,702664,1423560,899272,1947848,243912,768200,1816776,506056]
+private def keys38_eq : Compact.B38.toList.map (fun x : CoreTrace => x.first.core) = keys38 := by rfl
+private def keys39 : List Nat := [1554632,1030344,2078920,1823944,513224,1037512,2086088,1985736,1920200,1002696,2051272,1887432,1756360,2018504,1690824,1952968]
+private def keys39_eq : Compact.B39.toList.map (fun x : CoreTrace => x.first.core) = keys39 := by rfl
+private def keys40 : List Nat := [1821896,1035464,2084040,863432,994504,1682632,896200,1944776,1289416,1813704,1551560,1027272,2075848,1961160,1043656,2092232]
+private def keys40_eq : Compact.B40.toList.map (fun x : CoreTrace => x.first.core) = keys40 := by rfl
+private def keys41 : List Nat := [990408,957640,1678536,892104,761032,1809608,498888,1547464,1023176,2071752,2055368,2022600,1957064,1825992,1563848,1039560]
+private def keys41_eq : Compact.B41.toList.map (fun x : CoreTrace => x.first.core) = keys41 := by rfl
+private def keys42 : List Nat := [2088136,998600,2047176,1948872,1555656,1031368,2079944,1047752,2096328,1783496,1881800,964296,1685192,1947336,1816264,1029832]
+private def keys42_eq : Compact.B42.toList.map (fun x : CoreTrace => x.first.core) = keys42 := by rfl
+private def keys43 : List Nat := [2078408,2094792,1781448,1879752,2010824,1683144,896712,1945288,1814216,1027784,2076360,2027208,1961672,1044168,2092744,1973960]
+private def keys43_eq : Compact.B43.toList.map (fun x : CoreTrace => x.first.core) = keys43 := by rfl
+private def keys44 : List Nat := [1908424,1777352,1515208,990920,2039496,1875656,1744584,1482440,958152,2006728,1416904,892616,1941192,1285832,761544,1810120]
+private def keys44_eq : Compact.B44.toList.map (fun x : CoreTrace => x.first.core) = keys44 := by rfl
+private def keys45 : List Nat := [1547976,1023688,2072264,2014920,1556168,1031880,2080456,2096840,1784264,1882568,1685960,1948104,244168,768456,1817032,506312]
+private def keys45_eq : Compact.B45.toList.map (fun x : CoreTrace => x.first.core) = keys45 := by rfl
+private def keys46 : List Nat := [1030600,2079176,1964488,2095560,2026952,1961416,1568200,1043912,2092488,1908168,1777096,990664,2039240,1875400,1678792,1940936]
+private def keys46_eq : Compact.B46.toList.map (fun x : CoreTrace => x.first.core) = keys46 := by rfl
+private def keys47 : List Nat := [761288,1809864,499144,1023432,2072008,2055624,1957320,1826248,1039816,2088392,998856,2047432,1555912,1031624,2080200,2096584]
+private def keys47_eq : Compact.B47.toList.map (fun x : CoreTrace => x.first.core) = keys47 := by rfl
+private def keys48 : List Nat := [1949640,1818568,1032136,2080712,2097096,989528,432472,366936,891224,235864,498008,1022296,2070872,997720,1489240,964952]
+private def keys48_eq : Compact.B48.toList.map (fun x : CoreTrace => x.first.core) = keys48 := by rfl
+private def keys49 : List Nat := [2013528,637272,899416,1947992,244056,768344,1554776,1030488,2079064,1014104,2062680,915800,1964376,1046872,2095448,996696]
+private def keys49_eq : Compact.B49.toList.map (fun x : CoreTrace => x.first.core) = keys49 := by rfl
+private def keys50 : List Nat := [1750360,2012504,1815896,1553752,1029464,2078040,2026840,1961304,1043800,2092376,990552,1482072,1416536,892248,1285464,499032]
+private def keys50_eq : Compact.B50.toList.map (fun x : CoreTrace => x.first.core) = keys50 := by rfl
+private def keys51 : List Nat := [1547608,1023320,2071896,2047320,2014552,1949016,1817944,1555800,1031512,2080088,1047896,2096472,1964888,1047384,2095960,1908568]
+private def keys51_eq : Compact.B51.toList.map (fun x : CoreTrace => x.first.core) = keys51 := by rfl
+private def keys52 : List Nat := [1515352,991064,2039640,1875800,1482584,1941336,499544,1548120,1023832,2072408,1818456,1556312,1032024,2080600,2096984,912600]
+private def keys52_eq : Compact.B52.toList.map (fun x : CoreTrace => x.first.core) = keys52 := by rfl
+private def keys53 : List Nat := [1961176,1043672,2092248,2014424,1948888,1817816,1555672,1031384,2079960,1047768,2096344,2029272,1570520,1046232,2094808,2027224]
+private def keys53_eq : Compact.B53.toList.map (fun x : CoreTrace => x.first.core) = keys53 := by rfl
+private def keys54 : List Nat := [1961688,1044184,2092760,1818328,1556184,1031896,2080472,2096856,1977816,1879512,1486296,2010584,1420760,896472,1945048,765400]
+private def keys54_eq : Compact.B54.toList.map (fun x : CoreTrace => x.first.core) = keys54 := by rfl
+private def keys55 : List Nat := [503256,1551832,1027544,2076120,1678808,761304,1809880,499160,1023448,2072024,1826264,1039832,2088408,769496,1555928,1031640]
+private def keys55_eq : Compact.B55.toList.map (fun x : CoreTrace => x.first.core) = keys55 := by rfl
+private def keys56 : List Nat := [2080216,2096600,2015192,1949656,1818584,1032152,2080728,2097112,892408,499192,1023480,2072056,769528,1555960,1031672,2080248]
+private def keys56_eq : Compact.B56.toList.map (fun x : CoreTrace => x.first.core) = keys56 := by rfl
+private def keys57 : List Nat := [1048056,2096632,2097144,698706,239954,764242,502098,1026386,2074962,1758546,775506,1824082,1037650,2086226,470354,994642]
+private def keys57_eq : Compact.B57.toList.map (fun x : CoreTrace => x.first.core) = keys57 := by rfl
+private def keys58 : List Nat := [1420626,1289554,765266,503122,1551698,1027410,2075986,1482066,957778,2006354,1940818,1285458,1809746,1547602,1023314,2071890]
+private def keys58_eq : Compact.B58.toList.map (fun x : CoreTrace => x.first.core) = keys58 := by rfl
+private def keys59 : List Nat := [2022738,1826130,1039698,2088274,1949010,1817938,1555794,1031506,2080082,1047890,2096466,1914322,1750482,1684946,898514,1947090]
+private def keys59_eq : Compact.B59.toList.map (fun x : CoreTrace => x.first.core) = keys59 := by rfl
+private def keys60 : List Nat := [767442,1816018,505298,1029586,2078162,1963474,1045970,2094546,962002,1682898,896466,765394,1813970,503250,1027538,2076114]
+private def keys60_eq : Compact.B60.toList.map (fun x : CoreTrace => x.first.core) = keys60 := by rfl
+private def keys61 : List Nat := [1043922,2092498,2022866,1957330,1826258,1039826,2088402,900562,769490,1555922,1031634,2080210,2096594,1818578,1032146,2080722]
+private def keys61_eq : Compact.B61.toList.map (fun x : CoreTrace => x.first.core) = keys61 := by rfl
+private def keys62 : List Nat := [2097106,2029418,1046378,2094954,1556330,1032042,2080618,2097002,2088426,1818090,1555946,1031658,2080234,2096618,2097130,1949082]
+private def keys62_eq : Compact.B62.toList.map (fun x : CoreTrace => x.first.core) = keys62 := by rfl
+private def keys63 : List Nat := [1818010,507290,1555866,1031578,2080154,1047962,2096538,899546,768474,506330,1030618,2079194,1961434,1043930,2092506,998874]
+private def keys63_eq : Compact.B63.toList.map (fun x : CoreTrace => x.first.core) = keys63 := by rfl
+private def keys64 : List Nat := [1818074,1031642,2080218,2096602,1818586,1032154,2080730,2097114,2097146,2094558,2022878,1826270,1039838,2088414,2096606,1032158]
+private def keys64_eq : Compact.B64.toList.map (fun x : CoreTrace => x.first.core) = keys64 := by rfl
+private def keys65 : List Nat := [2080734,2097118,2097150,2097151]
+private def keys65_eq : Compact.B65.toList.map (fun x : CoreTrace => x.first.core) = keys65 := by rfl
 theorem keys_match : records.toList.map (fun x => x.first.core) = CertifiedCore.reps7.toList := by
+  simp only [records,Array.toList_append,List.map_append,keys0_eq,keys1_eq,keys2_eq,keys3_eq,keys4_eq,keys5_eq,keys6_eq,keys7_eq,keys8_eq,keys9_eq,keys10_eq,keys11_eq,keys12_eq,keys13_eq,keys14_eq,keys15_eq,keys16_eq,keys17_eq,keys18_eq,keys19_eq,keys20_eq,keys21_eq,keys22_eq,keys23_eq,keys24_eq,keys25_eq,keys26_eq,keys27_eq,keys28_eq,keys29_eq,keys30_eq,keys31_eq,keys32_eq,keys33_eq,keys34_eq,keys35_eq,keys36_eq,keys37_eq,keys38_eq,keys39_eq,keys40_eq,keys41_eq,keys42_eq,keys43_eq,keys44_eq,keys45_eq,keys46_eq,keys47_eq,keys48_eq,keys49_eq,keys50_eq,keys51_eq,keys52_eq,keys53_eq,keys54_eq,keys55_eq,keys56_eq,keys57_eq,keys58_eq,keys59_eq,keys60_eq,keys61_eq,keys62_eq,keys63_eq,keys64_eq,keys65_eq]
   decide +kernel
+end
 
 theorem record_for {g : Nat} (h : g ∈ CertifiedCore.reps7.toList) :
     ∃ c ∈ records.toList, c.first.core = g := by
