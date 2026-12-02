@@ -7843,454 +7843,6 @@ theorem firstRows (g : Nat) (ex : List (List Nat)) (h : initialScreen g ex) : sh
 
 end Resolvent.FastQuad
 
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-def blockBits := 49*128
-def oneBlock : Nat := 1 <<< blockBits
-def fldMask := base-1
-def rep (v stride : Nat) : Nat → Nat
-  | 0 => 0
-  | n+1 => v ||| (rep v stride n <<< stride)
-def spreadDigits (q : Nat) (c : Nat) : Nat :=
-  ((c &&& ((1 <<< (49*q))-1)) * rep 1 (49*127) q) &&& rep fldMask blockBits q
-def queries (q : Nat) (c : Nat) : Nat :=
-  let s := spreadDigits q c
-  ((s <<< blockBits) - s) / fldMask
-def querySimple (q c : Nat) : Nat :=
-  match q with
-  | 0 => 0
-  | n+1 => ((c &&& fldMask)*onesFast) ||| (querySimple n (c >>> 49) <<< blockBits)
-def groupMask (q : Nat) (cols : List (Nat × Nat)) (start : Nat) (simple : Bool) : Nat :=
-  let cap := rep ((2^48-1)*onesFast) blockBits q
-  let sigs := cols.map fun (c,r) =>
-    let qv := if simple then querySimple q (c >>> (49*start)) else queries q (c >>> (49*start))
-    (cap+qv-r, cap+r-qv)
-  (runBatch {} sigs).bad &&& rep ((2^48)*onesFast) blockBits q
-def baseline (cols : List Nat) (ex : List (List Nat)) : Bool :=
-  ex.length == 128 && ((List.range 128).zip ex).all fun (u,bs) => rowMask cols u == guardMask 48 bs
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-def stitch (c : Nat) : Nat → Nat → Nat × Nat
-  | 0,_ => (0,0)
-  | q+1, u =>
-    let (p,n) := stitch c q (u+1)
-    let v := (c >>> (49*u)) &&& fldMask
-    ((bigger 48 v c onesFast &&& (oneBlock-1)) ||| (p <<< blockBits),
-     (smaller 48 v c onesFast &&& (oneBlock-1)) ||| (n <<< blockBits))
-def stitchedMask (q : Nat) (cols : List Nat) (u : Nat) : Nat :=
-  (runBatch {} (cols.map fun c => stitch c q u)).bad &&& rep ((2^48)*onesFast) blockBits q
-def checkDigits : Nat → Nat → List (List Nat) → Bool
-  | 0, _, _ => true
-  | _+1, _, [] => false
-  | q+1, m, b::bs => (m &&& (oneBlock-1)) == guardMask 48 b && checkDigits q (m >>> blockBits) bs
-end Resolvent.Tile
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-def window (m i : Nat) := (m >>> (blockBits*i)) &&& (oneBlock-1)
-theorem powBlock : oneBlock=2^blockBits := by simp [oneBlock,Nat.shiftLeft_eq]
-theorem mask_cap : 2^48*onesFast < 2^blockBits := by decide +kernel
-
-theorem cat_low (x y b : Nat) (hb : b<blockBits) :
- ((x &&& (oneBlock-1)) ||| (y <<< blockBits)).testBit b = x.testBit b := by
-  simp [powBlock,Nat.testBit_or,Nat.testBit_shiftLeft,hb, Nat.not_le.mpr hb]
-theorem cat_high (x y b : Nat) :
- ((x &&& (oneBlock-1)) ||| (y <<< blockBits)).testBit (blockBits+b) = y.testBit b := by
-  simp [powBlock,Nat.testBit_or,Nat.testBit_shiftLeft, show ¬blockBits+b<blockBits by omega]
-
-def sig (c u : Nat) : Nat × Nat :=
-  let a := (c >>> (49*u)) &&& fldMask
-  (bigger 48 a c onesFast, smaller 48 a c onesFast)
-
-theorem stitch_bits (c q u i b : Nat) (hi : i<q) (hb : b<blockBits):
- ((stitch c q u).1.testBit (blockBits*i+b), (stitch c q u).2.testBit (blockBits*i+b)) =
- ((sig c (u+i)).1.testBit b, (sig c (u+i)).2.testBit b) := by
- induction q generalizing u i with
- | zero => omega
- | succ q ih =>
-   cases h : stitch c q (u+1) with
-   | mk p n =>
-     cases i with
-     | zero =>
-       simp only [stitch,h,Nat.mul_zero,Nat.zero_add,Nat.add_zero,cat_low _ _ _ hb,sig]
-     | succ i =>
-       have hh := ih (u+1) i (by omega)
-       rw [h] at hh
-       have ix : blockBits*(i+1)+b=blockBits+(blockBits*i+b) := by rw [Nat.mul_succ]; omega
-       simpa only [stitch,h,ix,cat_high,Nat.add_assoc,Nat.add_comm 1 i] using hh
-
-theorem rep_bits (x q i b : Nat) (hx : x<2^blockBits) (hi : i<q) (hb : b<blockBits):
- (rep x blockBits q).testBit (blockBits*i+b) = x.testBit b := by
- induction q generalizing i with
- | zero => omega
- | succ q ih =>
-   have he : x &&& (oneBlock-1) = x := by rw [powBlock]; exact Nat.and_two_pow_sub_one_of_lt_two_pow hx
-   cases i with
-   | zero => simpa [rep,he] using cat_low x (rep x blockBits q) b hb
-   | succ i =>
-     have ix : blockBits*(i+1)+b=blockBits+(blockBits*i+b) := by rw [Nat.mul_succ]; omega
-     simp only [rep,ix]
-     rw [←he,cat_high]
-     rw [he]
-     exact ih i (by omega)
-
-theorem window_stitch (cols : List Nat) (q u i : Nat) (hi : i<q):
- window (stitchedMask q cols u) i = rowMask cols (u+i) := by
- apply Nat.eq_of_testBit_eq
- intro b
- simp only [window,Nat.testBit_and,Nat.testBit_shiftRight,powBlock,Nat.testBit_two_pow_sub_one]
- by_cases hb : b<blockBits
- · simp only [hb,decide_true,Bool.and_true,stitchedMask,Nat.testBit_and,rep_bits _ _ _ _ mask_cap hi hb]
-   unfold rowMask
-   rw [Nat.testBit_and]
-   let qs := cols.map (fun c => stitch c q u)
-   let rs := cols.map (fun c => sig c (u+i))
-   have ha := project_run (blockBits*i+b) {} qs
-   have hc := project_run b {} rs
-   have eq : qs.map (fun v => (v.1.testBit (blockBits*i+b),v.2.testBit (blockBits*i+b))) =
-             rs.map (fun v => (v.1.testBit b,v.2.testBit b)) := by
-     simp only [qs,rs,List.map_map]
-     apply List.map_congr_left
-     intro c _
-     exact stitch_bits c q u i b hi hb
-   rw [eq] at ha
-   have hs : project (blockBits*i+b) {} = project b {} := by simp [project]
-   rw [hs,←hc] at ha
-   exact congrArg (fun t : Bool => Bool.and t ((2^48*onesFast).testBit b)) (congrArg ScalarState.bad ha)
- · have hguard : (2^48*onesFast).testBit b = false :=
-     Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le mask_cap (Nat.pow_le_pow_right (by decide) (by omega)))
-   simp [hb,rowMask,Nat.testBit_and,hguard]
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-
-theorem checkDigits_sound {q m i : Nat} {bs : List Nat} {ex : List (List Nat)}
-    (hh : checkDigits q m ex = true) (hi : i<q) (he : ex[i]?=some bs) :
-    window m i = guardMask 48 bs := by
- induction q generalizing i m ex with
- | zero => omega
- | succ q ih =>
-   cases ex with
-   | nil => simp [checkDigits] at hh
-   | cons x xs =>
-     simp only [checkDigits,Bool.and_eq_true,beq_iff_eq] at hh
-     cases i with
-     | zero =>
-       simp only [List.getElem?_cons_zero,Option.some.injEq] at he
-       simpa [window,←he] using hh.1
-     | succ i =>
-       have h := ih (i:=i) (m:=m >>> blockBits) (ex:=xs) hh.2 (by omega) (by simpa using he)
-       change ((m >>> blockBits) >>> (blockBits*i)) &&& (oneBlock-1) = _ at h
-       rw [←Nat.shiftRight_add] at h
-       change (m >>> (blockBits*(i+1))) &&& (oneBlock-1) = _
-       rw [show blockBits*(i+1)=blockBits+blockBits*i by rw [Nat.mul_succ]; omega]
-       exact h
-
-def batchTest (q : Nat) (f : Nat → Nat) : Nat → Nat → List (List Nat) → Bool
-  | 0, _, _ => true
-  | n+1,u,ex => checkDigits q (f u) ex && batchTest q f n (u+q) (ex.drop q)
-
-theorem batchTest_sound {q : Nat} {cols : List Nat} {f : Nat → Nat}
-    {n u i : Nat} {bs : List Nat} {ex : List (List Nat)}
-    (hf : ∀ v j, v+q≤128 → j<q → window (f v) j = rowMask cols (v+j))
-    (hh : batchTest q f n u ex = true) (hi : i<n*q) (he : ex[i]?=some bs)
-    (hmax : u+n*q≤128) : rowMask cols (u+i) = guardMask 48 bs := by
- induction n generalizing i u ex with
- | zero => simp at hi
- | succ n ih =>
-   simp only [batchTest,Bool.and_eq_true] at hh
-   rw [Nat.succ_mul] at hi hmax
-   by_cases hj : i<q
-   · rw [←hf u i (by omega) hj]
-     exact checkDigits_sound hh.1 hj he
-   · have hg : (ex.drop q)[i-q]? = some bs := by
-       rw [List.getElem?_drop,show q+(i-q)=i by omega]; exact he
-     have h := ih hh.2 (by omega : i-q<n*q) hg (by omega)
-     simpa only [show u+q+(i-q)=u+i by omega] using h
-
-theorem batch_baseline {q n : Nat} {cols : List Nat} {f : Nat → Nat} {ex : List (List Nat)}
-    (size : n*q=128) (hlen : ex.length=128)
-    (hf : ∀ v j, v+q≤128 → j<q → window (f v) j = rowMask cols (v+j))
-    (h : batchTest q f n 0 ex = true) : baseline cols ex = true := by
- simp only [baseline,hlen,beq_self_eq_true,Bool.true_and,List.all_eq_true]
- intro uv huv
- obtain ⟨i,hh⟩ := List.getElem?_of_mem huv
- rcases List.getElem?_zip_eq_some.mp hh with ⟨h₁,h₂⟩
- have hi : i<128 := by
-   by_cases hk : i<128
-   · exact hk
-   · rw [List.getElem?_eq_none (by simpa using Nat.le_of_not_gt hk)] at h₁
-     contradiction
- rw [List.getElem?_range hi] at h₁
- have hs := batchTest_sound hf h (by omega : i<n*q) h₂ (by omega)
- simpa [←Option.some.inj h₁] using hs
-
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-
-private abbrev cap := (2^48 - 1)*onesFast
-
-private theorem capBound : cap+cap < oneBlock := by decide +kernel
-
-private theorem joinBlock (a b : Nat) (ha : a < oneBlock) :
-    a ||| (b <<< blockBits) = a + oneBlock * b := by
-  have h : a < 2 ^ blockBits := by simpa [oneBlock, Nat.one_shiftLeft] using ha
-  rw [Nat.or_comm, ← Nat.shiftLeft_add_eq_or_of_lt h, Nat.shiftLeft_eq]
-  simp [oneBlock, Nat.one_shiftLeft, Nat.mul_comm, Nat.add_comm]
-
-private theorem maskBlock (a : Nat) (ha : a < oneBlock) :
-    a &&& (oneBlock-1) = a := by
-  rw [oneBlock, Nat.one_shiftLeft, Nat.and_two_pow_sub_one_of_lt_two_pow]
-  simpa [oneBlock,Nat.one_shiftLeft] using ha
-
-private theorem stitch_adds (c q u : Nat) (hc : c ≤ cap)
-    (hd : ∀ i, i < 128 → ((c >>> (49*i)) &&& fldMask) ≤ 2^48-1) (hu : u+q ≤ 128) :
-    rep c blockBits q + (stitch c q u).1 =
-        rep cap blockBits q + querySimple q (c >>> (49*u)) ∧
-    querySimple q (c >>> (49*u)) + (stitch c q u).2 =
-        rep cap blockBits q + rep c blockBits q := by
-  induction q generalizing u with
-  | zero => simp [rep, stitch, querySimple]
-  | succ q ih =>
-    let v := (c >>> (49*u)) &&& fldMask
-    let b := v * onesFast
-    have hb : b ≤ cap := Nat.mul_le_mul_right _ (hd u (by omega))
-    have hc0 : c < oneBlock := Nat.lt_of_le_of_lt hc (by have := capBound; omega)
-    have hb0 : b < oneBlock := Nat.lt_of_le_of_lt hb (by have := capBound; omega)
-    have hx : cap < oneBlock := by have := capBound; omega
-    have hg : bigger 48 v c onesFast = cap+b-c := by simp [bigger,cap,b,Nat.add_mul]
-    have hl : smaller 48 v c onesFast = cap+c-b := by rfl
-    have hg0 : cap+b-c < oneBlock := by have := capBound; omega
-    have hl0 : cap+c-b < oneBlock := by have := capBound; omega
-    have shift : (c >>> (49*u)) >>> 49 = c >>> (49*(u+1)) := by
-      rw [← Nat.shiftRight_add, Nat.mul_add, Nat.mul_one]
-    have ht := ih (u+1) (by omega)
-    cases hh : stitch c q (u+1) with
-    | mk sp sn =>
-      simp only [hh] at ht
-      have hp := congrArg (oneBlock * ·) ht.1
-      have hn := congrArg (oneBlock * ·) ht.2
-      simp only [Nat.mul_add] at hp hn
-      simp only [rep, stitch, querySimple, shift, hh]
-      change (c ||| (rep c blockBits q <<< blockBits)) +
-          ((bigger 48 v c onesFast &&& (oneBlock-1)) ||| (sp <<< blockBits)) =
-          (cap ||| (rep cap blockBits q <<< blockBits)) +
-            (b ||| (querySimple q (c >>> (49*(u+1))) <<< blockBits)) ∧
-        (b ||| (querySimple q (c >>> (49*(u+1))) <<< blockBits)) +
-          ((smaller 48 v c onesFast &&& (oneBlock-1)) ||| (sn <<< blockBits)) =
-          (cap ||| (rep cap blockBits q <<< blockBits)) + (c ||| (rep c blockBits q <<< blockBits))
-      rw [hg, hl, maskBlock _ hg0, maskBlock _ hl0]
-      simp only [joinBlock _ _ hc0,joinBlock _ _ hg0,joinBlock _ _ hl0,
-        joinBlock _ _ hx,joinBlock _ _ hb0]
-      simp only [Nat.mul_add,Nat.mul_one] at hp hn ⊢
-      omega
-
-theorem stitch_eq_comparisons (c q u : Nat) (hc : c ≤ (2^48-1)*onesFast)
-    (hd : ∀ i, i < 128 → ((c >>> (49*i)) &&& fldMask) ≤ 2^48-1)
-    (hu : u+q ≤ 128) :
-    stitch c q u =
-      (rep ((2^48-1)*onesFast) blockBits q + querySimple q (c >>> (49*u)) - rep c blockBits q,
-       rep ((2^48-1)*onesFast) blockBits q + rep c blockBits q - querySimple q (c >>> (49*u))) := by
-  have ⟨h1,h2⟩ := stitch_adds c q u hc hd hu
-  apply Prod.ext <;> change _ = _ - _
-  · rw [← h1, Nat.add_sub_cancel_left]
-  · rw [← h2, Nat.add_sub_cancel_left]
-
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-set_option maxRecDepth 100000
-set_option exponentiation.threshold 10000
-
-private def chunks (f : Nat → Nat) (s : Nat) : Nat → Nat → Nat
-  | 0, _ => 0
-  | q+1, offset => f offset ||| (chunks f s q (offset+1) <<< s)
-
-private theorem chunks_const (v s q offset : Nat) :
-    chunks (fun _ => v) s q offset = rep v s q := by
-  induction q generalizing offset with
-  | zero => rfl
-  | succ q ih => simp [chunks,rep,ih]
-
-private theorem chunk_bit (f : Nat → Nat) (s q o u b : Nat)
-    (hf : ∀ j, f j < 2^s) (hb : b < s) :
-    (chunks f s q o).testBit (s*u+b) = (decide (u<q) && (f (o+u)).testBit b) := by
-  induction q generalizing o u with
-  | zero => simp [chunks]
-  | succ q ih =>
-    cases u with
-    | zero => simp [chunks,Nat.testBit_or,Nat.testBit_shiftLeft,Nat.not_le_of_gt hb]
-    | succ u =>
-      have hi : s ≤ s*(u+1)+b := by rw [Nat.mul_succ]; omega
-      have he : (f o).testBit (s*(u+1)+b) = false :=
-        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le (hf o) (Nat.pow_le_pow_right (by decide) hi))
-      have hs : s*(u+1)+b-s = s*u+b := by rw [Nat.mul_succ]; omega
-      simp only [chunks,Nat.testBit_or,Nat.testBit_shiftLeft,he,Bool.false_or,hi,decide_true,
-        Bool.true_and,hs,ih,Nat.succ_lt_succ_iff]
-      rw [show o+1+u=o+(u+1) by omega]
-
-private theorem or_to_add {a s : Nat} (ha : a < 2^s) (b : Nat) :
-    a ||| (b <<< s) = a + b*2^s := by
-  rw [Nat.or_comm,← Nat.shiftLeft_add_eq_or_of_lt ha,Nat.shiftLeft_eq,Nat.add_comm]
-
-private theorem spread_mul (w s q : Nat) (hs : 0<s) (hw : w < 2^s) :
-    w * rep 1 s q = rep w s q := by
-  induction q with
-  | zero => simp [rep]
-  | succ q ih =>
-    rw [rep,rep,or_to_add (Nat.one_lt_two_pow (Nat.ne_of_gt hs)),or_to_add hw,Nat.mul_add,Nat.mul_one,
-      ← Nat.mul_assoc,ih]
-
-private abbrev fld (c u : Nat) := (c >>> (49*u)) &&& fldMask
-private theorem fldBound (c u : Nat) : fld c u < 2^49 := by
-  unfold fld fldMask base
-  rw [Nat.and_two_pow_sub_one_eq_mod]
-  exact Nat.mod_lt _ (by decide)
-
-private def scatter (q c : Nat) := chunks (fld c) blockBits q 0
-
-private theorem spread_eq_scatter (q c : Nat) (hq : q ≤ 127) :
-    spreadDigits q c = scatter q c := by
-  let w := c &&& ((1 <<< (49*q))-1)
-  have hw : w < 2^(49*127) := by
-    change c &&& ((1 <<< (49*q))-1) < _
-    rw [Nat.one_shiftLeft,Nat.and_two_pow_sub_one_eq_mod]
-    exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.two_pow_pos _)) (Nat.pow_le_pow_right (by decide) (by omega))
-  change (w * rep 1 (49*127) q) &&& rep fldMask blockBits q = _
-  rw [spread_mul _ _ _ (by decide) hw]
-  apply Nat.eq_of_testBit_eq
-  intro z
-  let u := z/blockBits
-  let b := z%blockBits
-  have hb : b < blockBits := Nat.mod_lt _ (by decide)
-  have hz : z = blockBits*u+b := (Nat.div_add_mod z blockBits).symm
-  rw [hz, Nat.testBit_and, ← chunks_const fldMask blockBits q 0, scatter]
-  have fh : ∀ j, fld c j < 2^blockBits := fun j =>
-    Nat.lt_of_lt_of_le (fldBound c j) (Nat.pow_le_pow_right (by decide) (by decide))
-  rw [chunk_bit _ _ _ _ _ _ (fun _ => by decide) hb, chunk_bit _ _ _ _ _ _ fh hb]
-  simp only [Nat.zero_add, fldMask, base, Nat.testBit_two_pow_sub_one]
-  by_cases hq' : u < q
-  · simp only [hq',decide_true,Bool.true_and]
-    by_cases hb' : b < 49
-    · simp only [hb',decide_true,Bool.and_true]
-      change (rep w (49*127) q).testBit (blockBits*u+b) = ((c >>> (49*u)) &&& ((2^49)-1)).testBit b
-      have he : blockBits*u+b = (49*127)*u+(49*u+b) := by unfold blockBits; omega
-      have hh : 49*u+b < 49*127 := by omega
-      rw [he, ← chunks_const w (49*127) q 0, chunk_bit _ _ _ _ _ _ (fun _ => hw) hh]
-      change _ = _
-      simp only [w,hq',Nat.one_shiftLeft,Nat.testBit_and,Nat.testBit_two_pow_sub_one,hb',
-        show 49*u+b<49*q by omega, decide_true, Bool.true_and, Bool.and_true, Nat.testBit_shiftRight]
-    · simp only [hb', fld, fldMask, base, Nat.testBit_and, Nat.testBit_two_pow_sub_one,
-        decide_false, Bool.and_false]
-  · simp [hq']
-
-private theorem repBound : fldMask * onesFast < 2^blockBits := by
-  decide +kernel
-
-private theorem scale_chunks (c q o : Nat) :
-    chunks (fld c) blockBits q o * onesFast =
-      querySimple q (c >>> (49*o)) := by
-  induction q generalizing o with
-  | zero => simp [chunks,querySimple]
-  | succ q ih =>
-    have h1 : fld c o < 2^blockBits := Nat.lt_of_lt_of_le (fldBound c o)
-      (Nat.pow_le_pow_right (by decide) (by decide))
-    have h2 : fld c o * onesFast < 2^blockBits := Nat.lt_of_le_of_lt
-      (Nat.mul_le_mul_right _ (by have := fldBound c o; unfold fldMask base; omega)) repBound
-    have hshift : (c >>> (49*o)) >>> 49 = c >>> (49*(o+1)) := by
-      rw [← Nat.shiftRight_add, Nat.mul_add, Nat.mul_one]
-    simp only [chunks,querySimple,hshift]
-    rw [or_to_add h1, or_to_add h2,Nat.add_mul]
-    rw [Nat.mul_right_comm _ (2^blockBits) onesFast, ih]
-
-theorem queries_eq_querySimple (q c : Nat) (hq : q ≤ 127) : queries q c = querySimple q c := by
-  unfold queries
-  dsimp only
-  rw [spread_eq_scatter _ _ hq, Nat.shiftLeft_eq, ← Nat.mul_sub_one]
-  have hd : fldMask ∣ 2^blockBits-1 := by decide +kernel
-  rw [Nat.mul_div_assoc _ hd]
-  change scatter q c * onesFast = _
-  simpa [scatter] using scale_chunks c q 0
-
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad SignedBatch
-set_option maxRecDepth 100000
-set_option maxHeartbeats 0
-def validCol (c : Nat) : Bool := c ≤ (2^48-1)*onesFast && (c &&& (2^48*onesFast)) == 0
-private theorem guards : ∀ i : Fin 128, (2^48*onesFast).testBit (49*i.val+48) = true := by decide +kernel
-theorem digitBound (c : Nat) (hv : validCol c = true) (i : Nat) (hi : i<128) :
-    ((c >>> (49*i)) &&& fldMask) ≤ 2^48-1 := by
-  simp only [validCol,Bool.and_eq_true,beq_iff_eq] at hv
-  have h := congrArg (fun z : Nat => z.testBit (49*i+48)) hv.2
-  have g := guards ⟨i,hi⟩
-  change (2^48*onesFast).testBit (49*i+48) = true at g
-  simp only [Nat.testBit_and,g,Bool.and_true,Nat.zero_testBit] at h
-  let d := (c >>> (49*i)) &&& fldMask
-  have p : d<2^(48+1) := by
-    change (c >>> (49*i)) &&& (2^49-1) < 2^49
-    rw [Nat.and_two_pow_sub_one_eq_mod]
-    exact Nat.mod_lt _ (by decide)
-  have b := SignedBatch.guard_bit (w:=48) p
-  have z : d.testBit 48 = false := by
-    simp only [d,Nat.testBit_and,Nat.testBit_shiftRight,h,Bool.false_and]
-  rw [z] at b
-  have hd : ¬ 2^48 ≤ d := by
-    intro hk
-    simp [hk] at b
-  change d ≤ 2^48-1
-  omega
-
-def fastGroup (q : Nat) (cols : List Nat) (ex : List (List Nat)) : Bool :=
-  ex.length == 128 && cols.all validCol &&
-    batchTest q (groupMask q (cols.map (fun c => (c,rep c blockBits q))) · false) (128/q) 0 ex
-
-theorem fastGroup_sound {q : Nat} {cols : List Nat} {ex : List (List Nat)} (hq : (128/q)*q=128) (hqSize : q≤127)
-    (hh : fastGroup q cols ex = true) : baseline cols ex = true := by
-  simp only [fastGroup,Bool.and_eq_true,beq_iff_eq,List.all_eq_true] at hh
-  apply batch_baseline hq hh.1.1 _ hh.2
-  intro v j hv hj
-  rw [←window_stitch cols q v j hj]
-  apply congrArg (fun m => window m j)
-  unfold groupMask stitchedMask
-  simp only [List.map_map,Function.comp_def,Bool.false_eq_true,ite_false]
-  apply congrArg (fun ss : List (Nat × Nat) => (runBatch {} ss).bad &&& rep ((2^48)*onesFast) blockBits q)
-  apply List.map_congr_left
-  intro c hc
-  rw [queries_eq_querySimple _ _ hqSize]
-  have hc' := hh.1.2 c hc
-  have hcap : c ≤ (2^48-1)*onesFast := by
-    simp only [validCol,Bool.and_eq_true,decide_eq_true_eq] at hc'
-    exact hc'.1
-  exact (stitch_eq_comparisons c q v hcap (digitBound c hc') hv).symm
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-theorem liftFlags (a b : Bool) (cols : List Nat) (ex : List (List Nat))
-    (h : (a && (b && fastGroup 16 cols ex)) = true) : (a && (b && baseline cols ex)) = true := by
-  have hs := Bool.and_eq_true_iff.mp h
-  have ht := Bool.and_eq_true_iff.mp hs.2
-  exact Bool.and_eq_true_iff.mpr ⟨hs.1,Bool.and_eq_true_iff.mpr
-    ⟨ht.1,fastGroup_sound (by decide : (128/16)*16=128) (by decide) ht.2⟩⟩
-end Resolvent.Tile
-
-namespace Resolvent.Tile
-open FastQuad PairCheck
-def accelerated (g : Nat) (ex : List (List Nat)) : Bool :=
-  let z := coreWord g
-  let L := fastCut g
-  decide (g < 2^21) && ((z != 0 && decide (0 ≤ L ∧ L ≤ 48)) && fastGroup 16 (quickColumns g z) ex)
-theorem initial_of_simd {g : Nat} {ex : List (List Nat)} (h : accelerated g ex = true) : initialScreen g ex :=
-  liftFlags (decide (g < 2^21)) ((coreWord g != 0) && decide (0 ≤ fastCut g ∧ fastCut g ≤ 48))
-    (quickColumns g (coreWord g)) ex h
-end Resolvent.Tile
-
 end
 
 section
@@ -8308,7 +7860,7 @@ open Resolvent.FastQuad
 namespace K0000
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 0 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 0 exceptional := goodCertificate.checked
 abbrev rows := fastRows 0
 theorem rows_verified : PairCheck.shiftedRows 0 = rows := firstRows _ _ good
@@ -8317,7 +7869,7 @@ end K0000
 namespace K0001
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 32768 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 32768 exceptional := goodCertificate.checked
 abbrev rows := fastRows 32768
 theorem rows_verified : PairCheck.shiftedRows 32768 = rows := firstRows _ _ good
@@ -8326,7 +7878,7 @@ end K0001
 namespace K0002
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 98304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 98304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 98304
 theorem rows_verified : PairCheck.shiftedRows 98304 = rows := firstRows _ _ good
@@ -8335,7 +7887,7 @@ end K0002
 namespace K0003
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 229376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 229376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 229376
 theorem rows_verified : PairCheck.shiftedRows 229376 = rows := firstRows _ _ good
@@ -8344,7 +7896,7 @@ end K0003
 namespace K0004
 def exceptional := partners (packedPairs [8591,8847,8975,9359,9487,9743,10655,10671,10911,10927,11039,11055,11423,11439,11551,11567,11807,11823,12703,12719,12959,12975,13087,13103,13471,13487,13599,13615,13855,13871,14783,15039,15167,15551,15679,15935])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 491520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 491520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 491520
 theorem rows_verified : PairCheck.shiftedRows 491520 = rows := firstRows _ _ good
@@ -8353,7 +7905,7 @@ end K0004
 namespace K0005
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1015808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1015808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1015808
 theorem rows_verified : PairCheck.shiftedRows 1015808 = rows := firstRows _ _ good
@@ -8362,7 +7914,7 @@ end K0005
 namespace K0006
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2064384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2064384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2064384
 theorem rows_verified : PairCheck.shiftedRows 2064384 = rows := firstRows _ _ good
@@ -8371,7 +7923,7 @@ end K0006
 namespace K0007
 def exceptional := partners (packedPairs [512,641,642,769,770,899,1024,1153,1154,1281,1282,1411,1536,1537,1538,1540,1544,1665,1666,1667,1669,1670,1673,1674,1793,1794,1795,1797,1798,1801,1802,1923,1927,1931,2048,2060,2177,2178,2189,2190,2305,2306,2317,2318,2435,2447,2560,2561,2562,2564,2568,2576,2689,2690,2691,2693,2694,2697,2698,2705,2706,2817,2818,2819,2821,2822,2825,2826,2833,2834,2947,2951,2955,2963,3072,3073,3074,3076,3080,3088,3201,3202,3203,3205,3206,3209,3210,3217,3218,3329,3330,3331,3333,3334,3337,3338,3345,3346,3459,3463,3467,3475,3584,3585,3586,3587,3588,3589,3590,3592,3593,3594,3596,3600,3601,3602,3604,3608,3713,3714,3715,3717,3718,3719,3721,3722,3723,3725,3726,3729,3730,3731,3733,3734,3737,3738,3841,3842,3843,3845,3846,3847,3849,3850,3851,3853,3854,3857,3858,3859,3861,3862,3865,3866,3971,3975,3979,3983,3987,3991,3995,4101,4102,4105,4106,4108,4109,4110,4113,4114,4116,4117,4118,4120,4121,4122,4124,4125,4126,4231,4235,4237,4238,4239,4243,4245,4246,4247,4249,4250,4251,4252,4253,4254,4255,4359,4363,4365,4366,4367,4371,4373,4374,4375,4377,4378,4379,4380,4381,4382,4383,4495,4503,4507,4509,4510,4511,4609,4610,4621,4622,4629,4630,4633,4634,4636,4637,4638,4640,4751,4759,4763,4765,4766,4767,4769,4867,4879,4887,4891,4893,4894,4895,4897,4898,5023,5027,5121,5122,5133,5134,5141,5142,5145,5146,5148,5149,5150,5152,5263,5271,5275,5277,5278,5279,5281,5379,5391,5399,5403,5405,5406,5407,5409,5410,5535,5539,5633,5634,5635,5637,5638,5641,5642,5649,5650,5661,5662,5664,5665,5666,5668,5672,5791,5793,5795,5797,5801,5891,5895,5899,5907,5919,5921,5922,5923,5925,5926,5929,5930,6051,6055,6059,6145,6146,6157,6158,6165,6166,6169,6170,6172,6173,6174,6176,6188,6287,6295,6299,6301,6302,6303,6305,6317,6318,6403,6415,6423,6427,6429,6430,6431,6433,6434,6446,6559,6563,6575,6657,6658,6659,6661,6662,6665,6666,6673,6674,6685,6686,6688,6689,6690,6692,6696,6704,6815,6817,6819,6821,6825,6833,6915,6919,6923,6931,6943,6945,6946,6947,6949,6950,6953,6954,6961,6962,7075,7079,7083,7091,7169,7170,7171,7173,7174,7177,7178,7185,7186,7197,7198,7200,7201,7202,7204,7208,7216,7327,7329,7331,7333,7337,7345,7427,7431,7435,7443,7455,7457,7458,7459,7461,7462,7465,7466,7473,7474,7587,7591,7595,7603,7681,7682,7683,7685,7686,7687,7689,7690,7691,7693,7694,7697,7698,7699,7701,7702,7705,7706,7712,7713,7714,7715,7716,7717,7718,7720,7721,7722,7724,7728,7729,7730,7732,7736,7841,7843,7845,7847,7849,7851,7853,7857,7859,7861,7865,7939,7943,7947,7951,7955,7959,7963,7969,7970,7971,7973,7974,7975,7977,7978,7979,7981,7982,7985,7986,7987,7989,7990,7993,7994,8099,8103,8107,8111,8115,8119,8123,8197,8198,8201,8202,8204,8205,8206,8209,8210,8212,8213,8214,8216,8217,8218,8220,8221,8222,8228,8232,8236,8240,8244,8248,8252,8327,8331,8333,8334,8335,8339,8341,8342,8343,8345,8346,8347,8348,8349,8350,8351,8358,8362,8364,8366,8370,8372,8374,8376,8378,8380,8382,8455,8459,8461,8462,8463,8467,8469,8470,8471,8473,8474,8475,8476,8477,8478,8479,8485,8486,8489,8490,8492,8493,8494,8497,8498,8500,8501,8502,8504,8505,8506,8508,8509,8510,8591,8599,8603,8605,8606,8607,8615,8619,8621,8622,8623,8627,8629,8630,8631,8633,8634,8635,8636,8637,8638,8639,8705,8706,8717,8718,8725,8726,8729,8730,8732,8733,8734,8736,8748,8756,8760,8764,8768,8835,8847,8855,8859,8861,8862,8863,8865,8866,8878,8886,8890,8892,8894,8897,8898,8975,8983,8987,8989,8990,8991,8993,9005,9006,9013,9014,9017,9018,9020,9021,9022,9026,9119,9123,9135,9143,9147,9149,9150,9151,9155,9217,9218,9229,9230,9237,9238,9241,9242,9244,9245,9246,9248,9260,9268,9272,9276,9280,9347,9359,9367,9371,9373,9374,9375,9377,9378,9390,9398,9402,9404,9406,9409,9410,9487,9495,9499,9501,9502,9503,9505,9517,9518,9525,9526,9529,9530,9532,9533,9534,9538,9631,9635,9647,9655,9659,9661,9662,9663,9667,9729,9730,9731,9733,9734,9737,9738,9745,9746,9757,9758,9760,9761,9762,9764,9768,9776,9788,9792,9793,9794,9796,9800,9859,9863,9867,9875,9887,9889,9890,9891,9893,9894,9897,9898,9905,9906,9918,9921,9922,9923,9925,9926,9929,9930,10015,10017,10019,10021,10025,10033,10045,10046,10050,10051,10054,10058,10147,10151,10155,10163,10175,10179,10183,10187,10241,10242,10253,10254,10261,10262,10265,10266,10268,10269,10270,10272,10284,10292,10296,10300,10304,10316,10371,10383,10391,10395,10397,10398,10399,10401,10402,10414,10422,10426,10428,10430,10433,10434,10445,10511,10519,10523,10525,10526,10527,10529,10541,10542,10549,10550,10553,10554,10556,10557,10558,10562,10573,10574,10655,10659,10671,10679,10683,10685,10686,10687,10691,10703,10753,10754,10755,10757,10758,10761,10762,10769,10770,10781,10782,10784,10785,10786,10788,10792,10800,10812,10816,10817,10818,10820,10824,10832,10883,10887,10891,10899,10911,10913,10914,10915,10917,10918,10921,10922,10929,10930,10942,10945,10946,10947,10949,10950,10953,10954,10961,10962,11039,11041,11043,11045,11049,11057,11069,11070,11074,11075,11078,11082,11090,11171,11175,11179,11187,11199,11203,11207,11211,11219,11265,11266,11267,11269,11270,11273,11274,11281,11282,11293,11294,11296,11297,11298,11300,11304,11312,11324,11328,11329,11330,11332,11336,11344,11395,11399,11403,11411,11423,11425,11426,11427,11429,11430,11433,11434,11441,11442,11454,11457,11458,11459,11461,11462,11465,11466,11473,11474,11551,11553,11555,11557,11561,11569,11581,11582,11586,11587,11590,11594,11602,11683,11687,11691,11699,11711,11715,11719,11723,11731,11777,11778,11779,11781,11782,11783,11785,11786,11787,11789,11790,11793,11794,11795,11797,11798,11801,11802,11808,11809,11810,11811,11812,11813,11814,11816,11817,11818,11820,11824,11825,11826,11828,11832,11840,11841,11842,11843,11844,11845,11846,11848,11849,11850,11852,11856,11857,11858,11860,11864,11907,11911,11915,11919,11923,11927,11931,11937,11938,11939,11941,11942,11943,11945,11946,11947,11949,11950,11953,11954,11955,11957,11958,11961,11962,11969,11970,11971,11973,11974,11975,11977,11978,11979,11981,11982,11985,11986,11987,11989,11990,11993,11994,12065,12067,12069,12071,12073,12075,12077,12081,12083,12085,12089,12098,12099,12102,12103,12106,12107,12110,12114,12115,12118,12122,12195,12199,12203,12207,12211,12215,12219,12227,12231,12235,12239,12243,12247,12251,12295,12299,12301,12302,12303,12307,12309,12310,12311,12313,12314,12315,12316,12317,12318,12319,12326,12330,12332,12334,12338,12340,12342,12344,12346,12348,12350,12357,12361,12364,12365,12369,12372,12373,12376,12377,12380,12381,12431,12439,12443,12445,12446,12447,12455,12459,12461,12462,12463,12467,12469,12470,12471,12473,12474,12475,12476,12477,12478,12479,12487,12491,12493,12494,12495,12499,12501,12502,12503,12505,12506,12507,12508,12509,12510,12511,12559,12567,12571,12573,12574,12575,12583,12587,12589,12590,12591,12595,12597,12598,12599,12601,12602,12603,12604,12605,12606,12607,12615,12619,12621,12622,12623,12627,12629,12630,12631,12633,12634,12635,12636,12637,12638,12639,12703,12719,12727,12731,12733,12734,12735,12751,12759,12763,12765,12766,12767,12803,12815,12823,12827,12829,12830,12831,12833,12834,12846,12854,12858,12860,12862,12865,12866,12877,12885,12889,12892,12893,12896,12959,12963,12975,12983,12987,12989,12990,12991,12995,13007,13015,13019,13021,13022,13023,13025,13026,13087,13091,13103,13111,13115,13117,13118,13119,13123,13135,13143,13147,13149,13150,13151,13153,13154,13247,13279,13283,13315,13327,13335,13339,13341,13342,13343,13345,13346,13358,13366,13370,13372,13374,13377,13378,13389,13397,13401,13404,13405,13408,13471,13475,13487,13495,13499,13501,13502,13503,13507,13519,13527,13531,13533,13534,13535,13537,13538,13599,13603,13615,13623,13627,13629,13630,13631,13635,13647,13655,13659,13661,13662,13663,13665,13666,13759,13791,13795,13827,13831,13835,13843,13855,13857,13858,13859,13861,13862,13865,13866,13873,13874,13886,13889,13890,13891,13893,13894,13897,13898,13905,13906,13917,13920,13921,13922,13924,13928,13987,13991,13995,14003,14015,14019,14023,14027,14035,14047,14049,14050,14051,14053,14054,14057,14058,14115,14119,14123,14131,14143,14147,14151,14155,14163,14175,14177,14178,14179,14181,14182,14185,14186,14307,14311,14315,14339,14351,14359,14363,14365,14366,14367,14369,14370,14382,14390,14394,14396,14398,14401,14402,14413,14421,14425,14428,14429,14432,14444,14495,14499,14511,14519,14523,14525,14526,14527,14531,14543,14551,14555,14557,14558,14559,14561,14562,14573,14574,14623,14627,14639,14647,14651,14653,14654,14655,14659,14671,14679,14683,14685,14686,14687,14689,14690,14701,14702,14783,14815,14819,14831,14851,14855,14859,14867,14879,14881,14882,14883,14885,14886,14889,14890,14897,14898,14910,14913,14914,14915,14917,14918,14921,14922,14929,14930,14941,14944,14945,14946,14948,14952,14960,15011,15015,15019,15027,15039,15043,15047,15051,15059,15071,15073,15074,15075,15077,15078,15081,15082,15089,15090,15139,15143,15147,15155,15167,15171,15175,15179,15187,15199,15201,15202,15203,15205,15206,15209,15210,15217,15218,15331,15335,15339,15347,15363,15367,15371,15379,15391,15393,15394,15395,15397,15398,15401,15402,15409,15410,15422,15425,15426,15427,15429,15430,15433,15434,15441,15442,15453,15456,15457,15458,15460,15464,15472,15523,15527,15531,15539,15551,15555,15559,15563,15571,15583,15585,15586,15587,15589,15590,15593,15594,15601,15602,15651,15655,15659,15667,15679,15683,15687,15691,15699,15711,15713,15714,15715,15717,15718,15721,15722,15729,15730,15843,15847,15851,15859,15875,15879,15883,15887,15891,15895,15899,15905,15906,15907,15909,15910,15911,15913,15914,15915,15917,15918,15921,15922,15923,15925,15926,15929,15930,15937,15938,15939,15941,15942,15943,15945,15946,15947,15949,15950,15953,15954,15955,15957,15958,15961,15962,15968,15969,15970,15971,15972,15973,15974,15976,15977,15978,15980,15984,15985,15986,15988,15992,16035,16039,16043,16047,16051,16055,16059,16067,16071,16075,16079,16083,16087,16091,16097,16098,16099,16101,16102,16103,16105,16106,16107,16109,16110,16113,16114,16115,16117,16118,16121,16122,16163,16167,16171,16175,16179,16183,16187,16195,16199,16203,16207,16211,16215,16219,16225,16226,16227,16229,16230,16231,16233,16234,16235,16237,16238,16241,16242,16243,16245,16246,16249,16250,16355,16359,16363,16367,16371,16375,16379])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 66560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 66560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 66560
 theorem rows_verified : PairCheck.shiftedRows 66560 = rows := firstRows _ _ good
@@ -8380,7 +7932,7 @@ end K0007
 namespace K0008
 def exceptional := partners (packedPairs [3073,3331,3333,3587,3589,3847,4120,4235,4237,4243,4245,4249,4250,4251,4252,4253,4378,4380,4507,4509,4510,4634,4636,4763,4765,4766,4894,5023,5275,5277,5409,5665,6299,6301,6433,6689,7201,7457,7459,7461,7465,7473,7713,7715,7717,7721,7729,7975,9377,10401,11297,11329,11427,11429,11433,11441,11587,11589,11843,11845,12103,12376,12431,12439,12443,12445,12446,12462,12470,12474,12476,12505,12634,12636,12703,12734,12763,12765,12890,12892,12959,12990,13019,13021,13150,13279,13345,13471,13502,14369,14495,14526,15395,15397,15401,15409,15457,15715,15717,15971,15973,16231])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 197632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 197632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 197632
 theorem rows_verified : PairCheck.shiftedRows 197632 = rows := firstRows _ _ good
@@ -8389,7 +7941,7 @@ end K0008
 namespace K0009
 def exceptional := partners (packedPairs [4243,4245,4249,6433,6689,7201,12439,12443,12445,12470,12474,12476,12703,12734,12959,12990,13471,13502])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 459776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 459776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 459776
 theorem rows_verified : PairCheck.shiftedRows 459776 = rows := firstRows _ _ good
@@ -8398,7 +7950,7 @@ end K0009
 namespace K0010
 def exceptional := partners (packedPairs [8990,9119,9150,9502,9631,9662,9758,9887,9918,10526,10655,10686,10782,10911,10942,11294,11423,11454,13087,13118,13247,13599,13630,13759,13855,13886,14015,14623,14654,14783,14879,14910,15039,15391,15422,15551])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 984064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 984064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 984064
 theorem rows_verified : PairCheck.shiftedRows 984064 = rows := firstRows _ _ good
@@ -8407,7 +7959,7 @@ end K0010
 namespace K0011
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1082368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1082368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1082368
 theorem rows_verified : PairCheck.shiftedRows 1082368 = rows := firstRows _ _ good
@@ -8416,7 +7968,7 @@ end K0011
 namespace K0012
 def exceptional := partners (packedPairs [4231,4235,4243,4751,4759,4763,5263,5271,5275,5791,6287,6295,6299,6815,7327,8455,8459,8467,8975,8983,8987,9487,9495,9499,10015,10511,10519,10523,11039,11551,12833,12866,13345,13378,13861,13865,13873,13894,13898,13906,14369,14402,14885,14889,14897,14918,14922,14930,15397,15401,15409,15430,15434,15442,15917,15925,15929,15950,15958,15962])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 99328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 99328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 99328
 theorem rows_verified : PairCheck.shiftedRows 99328 = rows := firstRows _ _ good
@@ -8425,7 +7977,7 @@ end K0012
 namespace K0013
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1147904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1147904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1147904
 theorem rows_verified : PairCheck.shiftedRows 1147904 = rows := firstRows _ _ good
@@ -8434,7 +7986,7 @@ end K0013
 namespace K0014
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 230400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 230400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 230400
 theorem rows_verified : PairCheck.shiftedRows 230400 = rows := firstRows _ _ good
@@ -8443,7 +7995,7 @@ end K0014
 namespace K0015
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1278976 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1278976 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1278976
 theorem rows_verified : PairCheck.shiftedRows 1278976 = rows := firstRows _ _ good
@@ -8452,7 +8004,7 @@ end K0015
 namespace K0016
 def exceptional := partners (packedPairs [4246,4250,4252])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 492544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 492544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 492544
 theorem rows_verified : PairCheck.shiftedRows 492544 = rows := firstRows _ _ good
@@ -8461,7 +8013,7 @@ end K0016
 namespace K0017
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1541120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1541120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1541120
 theorem rows_verified : PairCheck.shiftedRows 1541120 = rows := firstRows _ _ good
@@ -8470,7 +8022,7 @@ end K0017
 namespace K0018
 def exceptional := partners (packedPairs [12703,12959,13471,14495])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1016832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1016832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1016832
 theorem rows_verified : PairCheck.shiftedRows 1016832 = rows := firstRows _ _ good
@@ -8479,7 +8031,7 @@ end K0018
 namespace K0019
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2065408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2065408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2065408
 theorem rows_verified : PairCheck.shiftedRows 2065408 = rows := firstRows _ _ good
@@ -8488,7 +8040,7 @@ end K0019
 namespace K0020
 def exceptional := partners (packedPairs [2048,2177,2178,2180,2184,2305,2306,2308,2312,2435,2444,2561,2562,2564,2568,2691,2693,2694,2697,2698,2700,2819,2821,2822,2825,2826,2828,2951,2955,2957,2958,3073,3074,3076,3080,3203,3205,3206,3209,3210,3212,3331,3333,3334,3337,3338,3340,3463,3467,3469,3470,3587,3596,3719,3723,3725,3726,3847,3851,3853,3854,3983,4101,4102,4105,4106,4113,4114,4116,4117,4118,4120,4121,4122,4231,4235,4237,4238,4243,4245,4246,4247,4249,4250,4251,4252,4253,4254,4359,4363,4365,4366,4371,4373,4374,4375,4377,4378,4379,4380,4381,4382,4495,4503,4507,4509,4510,4511,4629,4630,4633,4634,4759,4763,4765,4766,4887,4891,4893,4894,5023,5141,5142,5145,5146,5271,5275,5277,5278,5399,5403,5405,5406,5535,5655,5659,5661,5662,5791,5795,5919,5923,6165,6166,6169,6170,6176,6295,6299,6301,6302,6305,6306,6316,6423,6427,6429,6430,6433,6434,6444,6559,6563,6659,6668,6689,6690,6692,6696,6799,6819,6821,6822,6825,6826,6927,6947,6949,6950,6953,6954,7079,7083,7171,7180,7201,7202,7204,7208,7311,7331,7333,7334,7337,7338,7439,7459,7461,7462,7465,7466,7591,7595,7715,7717,7718,7721,7722,7724,7843,7847,7851,7853,7854,7859,7971,7975,7979,7981,7982,7987,8111,8197,8198,8201,8202,8209,8210,8212,8213,8214,8216,8217,8218,8240,8341,8342,8345,8346,8372,8376,8469,8470,8473,8474,8500,8504,8599,8603,8605,8606,8625,8626,8636,8711,8715,8717,8718,8723,8725,8726,8727,8729,8730,8731,8732,8733,8734,8753,8754,8756,8760,8855,8859,8861,8862,8885,8886,8889,8890,8892,8983,8987,8989,8990,9013,9014,9017,9018,9020,9119,9123,9149,9150,9223,9227,9229,9230,9235,9237,9238,9239,9241,9242,9243,9244,9245,9246,9265,9266,9268,9272,9367,9371,9373,9374,9397,9398,9401,9402,9404,9495,9499,9501,9502,9525,9526,9529,9530,9532,9631,9635,9661,9662,9743,9751,9755,9757,9758,9759,9773,9774,9779,9781,9782,9785,9786,9788,9789,9790,9799,9803,9887,9911,9915,9917,9918,10015,10039,10043,10045,10046,10175,10261,10262,10265,10266,10272,10304,10371,10380,10401,10402,10404,10408,10433,10434,10436,10440,10499,10508,10529,10530,10532,10536,10561,10562,10564,10568,10659,10661,10662,10665,10666,10668,10691,10693,10694,10697,10698,10700,10775,10779,10781,10782,10785,10786,10796,10819,10820,10824,10895,10915,10917,10918,10921,10922,10949,10950,10953,10954,10956,11023,11043,11045,11046,11049,11050,11077,11078,11081,11082,11084,11171,11175,11179,11181,11182,11187,11207,11211,11212,11213,11214,11287,11291,11293,11294,11297,11298,11308,11331,11332,11336,11407,11427,11429,11430,11433,11434,11461,11462,11465,11466,11468,11535,11555,11557,11558,11561,11562,11589,11590,11593,11594,11596,11683,11687,11691,11693,11694,11699,11719,11723,11724,11725,11726,11807,11811,11837,11838,11852,11863,11867,11943,11947,11981,11982,12071,12075,12109,12110,12207,12239,12307,12309,12310,12313,12314,12316,12340,12344,12369,12370,12439,12443,12445,12446,12469,12470,12473,12474,12476,12499,12501,12502,12505,12506,12567,12571,12573,12574,12597,12598,12601,12602,12604,12627,12629,12630,12633,12634,12703,12727,12731,12733,12734,12759,12763,12765,12766,12823,12827,12829,12830,12853,12854,12857,12858,12860,12883,12885,12886,12889,12890,12959,12963,12989,12990,13004,13015,13019,13087,13091,13117,13118,13132,13143,13147,13247,13279,13335,13339,13341,13342,13365,13366,13369,13370,13372,13395,13397,13398,13401,13402,13471,13475,13501,13502,13516,13527,13531,13599,13603,13629,13630,13644,13655,13659,13759,13791,13855,13879,13883,13885,13886,13911,13915,13917,13918,14015,14047,14143,14175,14339,14348,14369,14370,14404,14408,14432,14479,14499,14540,14561,14562,14564,14568,14607,14627,14668,14689,14690,14692,14696,14819,14828,14863,14883,14924,14945,14946,14948,14952,15011,15015,15019,15027,15052,15053,15054,15068,15075,15077,15078,15081,15082,15084,15139,15143,15147,15155,15180,15181,15182,15196,15203,15205,15206,15209,15210,15212,15335,15339,15341,15342,15375,15395,15436,15457,15458,15460,15464,15523,15527,15531,15539,15564,15565,15566,15580,15587,15589,15590,15593,15594,15596,15651,15655,15659,15667,15692,15693,15694,15708,15715,15717,15718,15721,15722,15724,15847,15851,15853,15854,15971,15980,16103,16107,16109,16110,16231,16235,16237,16238,16367])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 396288 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 396288 exceptional := goodCertificate.checked
 abbrev rows := fastRows 396288
 theorem rows_verified : PairCheck.shiftedRows 396288 = rows := firstRows _ _ good
@@ -8497,7 +8049,7 @@ end K0020
 namespace K0021
 def exceptional := partners (packedPairs [4231,4235,4237,4238,4359,4363,4365,4366,4495,4511,6295,6299,6301,6302,6423,6427,6429,6430,6559,6663,6667,6669,6670,6689,6690,6819,6947,7175,7179,7181,7182,7201,7202,7331,7459,7715,7847,7851,7975,7979,8711,8715,8717,8718,8756,8760,9223,9227,9229,9230,9268,9272,9743,9759,9781,9782,9785,9786,9788,9917,9918,10045,10046,10375,10379,10381,10382,10401,10402,10436,10440,10503,10507,10509,10510,10529,10530,10564,10568,10659,10700,10775,10779,10781,10782,10915,10956,11043,11084,11175,11179,11213,11214,11287,11291,11293,11294,11427,11468,11555,11596,11687,11691,11725,11726,11807,12719,12751,13871,13903,14783,14815,15935,15967])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1444864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1444864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1444864
 theorem rows_verified : PairCheck.shiftedRows 1444864 = rows := firstRows _ _ good
@@ -8506,7 +8058,7 @@ end K0021
 namespace K0022
 def exceptional := partners (packedPairs [4231,4235,4243,4359,4363,4371,4495,4503,4507,4509,4510,5023,5535,5795,5923,6559,6819,6947,7331,7459,7715,12431,12439,12443,12559,12567,12571,12703,12959,13087,13471,13599,14495,14623])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 920576 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 920576 exceptional := goodCertificate.checked
 abbrev rows := fastRows 920576
 theorem rows_verified : PairCheck.shiftedRows 920576 = rows := firstRows _ _ good
@@ -8515,7 +8067,7 @@ end K0022
 namespace K0023
 def exceptional := partners (packedPairs [4495,4503,4507,4509,4510,5023,5535,6559,12476,12604,12733,12734])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1969152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1969152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1969152
 theorem rows_verified : PairCheck.shiftedRows 1969152 = rows := firstRows _ _ good
@@ -8524,7 +8076,7 @@ end K0023
 namespace K0024
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1215488 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1215488 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1215488
 theorem rows_verified : PairCheck.shiftedRows 1215488 = rows := firstRows _ _ good
@@ -8533,7 +8085,7 @@ end K0024
 namespace K0025
 def exceptional := partners (packedPairs [4380,4509,5923,6690,6819,7202,7331,7987,9743,11043,11555,11807,14627,14924,15436])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 429056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 429056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 429056
 theorem rows_verified : PairCheck.shiftedRows 429056 = rows := firstRows _ _ good
@@ -8542,7 +8094,7 @@ end K0025
 namespace K0026
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1477632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1477632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1477632
 theorem rows_verified : PairCheck.shiftedRows 1477632 = rows := firstRows _ _ good
@@ -8551,7 +8103,7 @@ end K0026
 namespace K0027
 def exceptional := partners (packedPairs [4238,4246,4250,4510,7715,11837,12445,12574,12703])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 953344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 953344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 953344
 theorem rows_verified : PairCheck.shiftedRows 953344 = rows := firstRows _ _ good
@@ -8560,7 +8112,7 @@ end K0027
 namespace K0028
 def exceptional := partners (packedPairs [4495,4503,4507,5023,5535,6559,11838])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2001920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2001920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2001920
 theorem rows_verified : PairCheck.shiftedRows 2001920 = rows := firstRows _ _ good
@@ -8569,7 +8121,7 @@ end K0028
 namespace K0029
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 101376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 101376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 101376
 theorem rows_verified : PairCheck.shiftedRows 101376 = rows := firstRows _ _ good
@@ -8578,7 +8130,7 @@ end K0029
 namespace K0030
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1149952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1149952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1149952
 theorem rows_verified : PairCheck.shiftedRows 1149952 = rows := firstRows _ _ good
@@ -8587,7 +8139,7 @@ end K0030
 namespace K0031
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 232448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 232448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 232448
 theorem rows_verified : PairCheck.shiftedRows 232448 = rows := firstRows _ _ good
@@ -8596,7 +8148,7 @@ end K0031
 namespace K0032
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1281024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1281024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1281024
 theorem rows_verified : PairCheck.shiftedRows 1281024 = rows := firstRows _ _ good
@@ -8605,7 +8157,7 @@ end K0032
 namespace K0033
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 494592 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 494592 exceptional := goodCertificate.checked
 abbrev rows := fastRows 494592
 theorem rows_verified : PairCheck.shiftedRows 494592 = rows := firstRows _ _ good
@@ -8614,7 +8166,7 @@ end K0033
 namespace K0034
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1543168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1543168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1543168
 theorem rows_verified : PairCheck.shiftedRows 1543168 = rows := firstRows _ _ good
@@ -8623,7 +8175,7 @@ end K0034
 namespace K0035
 def exceptional := partners (packedPairs [7715,9887,10015,10911,11039,11423,11551])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1018880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1018880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1018880
 theorem rows_verified : PairCheck.shiftedRows 1018880 = rows := firstRows _ _ good
@@ -8632,7 +8184,7 @@ end K0035
 namespace K0036
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2067456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2067456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2067456
 theorem rows_verified : PairCheck.shiftedRows 2067456 = rows := firstRows _ _ good
@@ -8641,7 +8193,7 @@ end K0036
 namespace K0037
 def exceptional := partners (packedPairs [3847,3865,4235,4237,4243,4245,4366,4374,4378,4380,4495,4503,4507,4509,4622,4630,4634,4636,4751,4759,4763,4765,4879,4887,4891,4893,4894,5023,5383,5401,5406,5535,5639,5657,5662,5791,6407,6425,6430,6559,6663,6681,6686,6815,7179,7181,7187,7189,7201,7459,7461,7715,7717,7975,8331,8333,8339,8341,8376,8971,8973,8979,8981,8993,9025,9230,9238,9242,9244,9359,9367,9371,9373,9402,9404,9479,9497,9502,9631,9735,9753,9758,9887,10019,10021,10057,10254,10262,10266,10268,10383,10391,10395,10397,10426,10428,10446,10503,10521,10526,10655,10759,10777,10782,10911,11043,11045,11081,11089,11279,11287,11291,11293,11294,11423,11454,12071,12121,13087,13247,13279,13599,13855,14623,14879,15391,15551,15583,16191,16223,16231,16249])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 826368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 826368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 826368
 theorem rows_verified : PairCheck.shiftedRows 826368 = rows := firstRows _ _ good
@@ -8650,7 +8202,7 @@ end K0037
 namespace K0038
 def exceptional := partners (packedPairs [7975,11454,12071,12121])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1874944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1874944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1874944
 theorem rows_verified : PairCheck.shiftedRows 1874944 = rows := firstRows _ _ good
@@ -8659,7 +8211,7 @@ end K0038
 namespace K0039
 def exceptional := partners (packedPairs [7204,7333,7334,7461,7462,7591,9272,9401,9402,9529,9530,9659,10788,10824,10917,10918,10953,10954,11045,11046,11081,11082,11175,11211])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 367616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 367616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 367616
 theorem rows_verified : PairCheck.shiftedRows 367616 = rows := firstRows _ _ good
@@ -8668,7 +8220,7 @@ end K0039
 namespace K0040
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416192
 theorem rows_verified : PairCheck.shiftedRows 1416192 = rows := firstRows _ _ good
@@ -8677,7 +8229,7 @@ end K0040
 namespace K0041
 def exceptional := partners (packedPairs [4636,4765,4766,4893,4894,5023,11293,11294,11423,11551])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891904
 theorem rows_verified : PairCheck.shiftedRows 891904 = rows := firstRows _ _ good
@@ -8686,7 +8238,7 @@ end K0041
 namespace K0042
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940480 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940480 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940480
 theorem rows_verified : PairCheck.shiftedRows 1940480 = rows := firstRows _ _ good
@@ -8695,7 +8247,7 @@ end K0042
 namespace K0043
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 236544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 236544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 236544
 theorem rows_verified : PairCheck.shiftedRows 236544 = rows := firstRows _ _ good
@@ -8704,7 +8256,7 @@ end K0043
 namespace K0044
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285120
 theorem rows_verified : PairCheck.shiftedRows 1285120 = rows := firstRows _ _ good
@@ -8713,7 +8265,7 @@ end K0044
 namespace K0045
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498688
 theorem rows_verified : PairCheck.shiftedRows 498688 = rows := firstRows _ _ good
@@ -8722,7 +8274,7 @@ end K0045
 namespace K0046
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547264
 theorem rows_verified : PairCheck.shiftedRows 1547264 = rows := firstRows _ _ good
@@ -8731,7 +8283,7 @@ end K0046
 namespace K0047
 def exceptional := partners (packedPairs [5023,9631,9887,10015,10655,10911,11039])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022976 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022976 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022976
 theorem rows_verified : PairCheck.shiftedRows 1022976 = rows := firstRows _ _ good
@@ -8740,7 +8292,7 @@ end K0047
 namespace K0048
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071552
 theorem rows_verified : PairCheck.shiftedRows 2071552 = rows := firstRows _ _ good
@@ -8749,7 +8301,7 @@ end K0048
 namespace K0049
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769024
 theorem rows_verified : PairCheck.shiftedRows 769024 = rows := firstRows _ _ good
@@ -8758,7 +8310,7 @@ end K0049
 namespace K0050
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817600
 theorem rows_verified : PairCheck.shiftedRows 1817600 = rows := firstRows _ _ good
@@ -8767,7 +8319,7 @@ end K0050
 namespace K0051
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 506880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 506880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 506880
 theorem rows_verified : PairCheck.shiftedRows 506880 = rows := firstRows _ _ good
@@ -8776,7 +8328,7 @@ end K0051
 namespace K0052
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555456
 theorem rows_verified : PairCheck.shiftedRows 1555456 = rows := firstRows _ _ good
@@ -8785,7 +8337,7 @@ end K0052
 namespace K0053
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031168
 theorem rows_verified : PairCheck.shiftedRows 1031168 = rows := firstRows _ _ good
@@ -8794,7 +8346,7 @@ end K0053
 namespace K0054
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079744 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079744 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079744
 theorem rows_verified : PairCheck.shiftedRows 2079744 = rows := firstRows _ _ good
@@ -8803,7 +8355,7 @@ end K0054
 namespace K0055
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047552
 theorem rows_verified : PairCheck.shiftedRows 1047552 = rows := firstRows _ _ good
@@ -8812,7 +8364,7 @@ end K0055
 namespace K0056
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096128 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096128 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096128
 theorem rows_verified : PairCheck.shiftedRows 2096128 = rows := firstRows _ _ good
@@ -8821,7 +8373,7 @@ end K0056
 namespace K0057
 def exceptional := partners (packedPairs [128,256,384,385,386,512,515,640,641,642,644,768,769,770,772,896,897,898,899,900,901,902,1024,1025,1026,1027,1028,1029,1030,1031,1152,1153,1154,1155,1156,1157,1158,1159,1160,1280,1281,1282,1283,1284,1285,1286,1287,1288,1408,1409,1410,1411,1412,1413,1414,1415,1416,1417,1418,1536,1537,1538,1539,1540,1541,1542,1543,1544,1547,1664,1665,1666,1667,1668,1669,1670,1671,1672,1673,1674,1676,1792,1793,1794,1795,1796,1797,1798,1799,1800,1801,1802,1804,1920,1921,1922,1923,1924,1925,1926,1927,1928,1929,1930,1931,1932,1933,1934,2048,2051,2053,2054,2055,2056,2057,2058,2059,2060,2061,2062,2063,2176,2177,2178,2179,2180,2181,2182,2183,2184,2185,2186,2187,2188,2189,2190,2191,2192,2304,2305,2306,2308,2311,2312,2313,2314,2315,2316,2317,2318,2319,2320,2321,2432,2433,2434,2435,2436,2437,2438,2439,2440,2441,2442,2443,2444,2445,2446,2447,2448,2449,2450,2560,2561,2562,2564,2567,2568,2569,2570,2571,2572,2573,2574,2575,2576,2577,2579,2688,2689,2690,2691,2692,2693,2694,2695,2696,2697,2698,2699,2700,2701,2702,2703,2704,2705,2706,2708,2816,2817,2818,2819,2820,2821,2822,2824,2825,2826,2827,2828,2829,2830,2831,2832,2833,2834,2835,2836,2837,2944,2945,2946,2947,2948,2949,2950,2951,2952,2953,2954,2955,2956,2957,2958,2959,2960,2961,2962,2963,2964,2965,2966,3072,3073,3074,3075,3076,3077,3078,3079,3080,3083,3085,3086,3087,3088,3089,3090,3091,3092,3093,3094,3095,3200,3201,3202,3203,3204,3205,3206,3207,3208,3209,3210,3211,3212,3213,3214,3215,3216,3217,3218,3219,3220,3221,3222,3223,3224,3328,3329,3330,3331,3332,3333,3334,3335,3336,3337,3338,3340,3343,3344,3345,3346,3347,3348,3349,3350,3351,3352,3353,3456,3457,3458,3459,3460,3461,3462,3463,3464,3465,3466,3467,3468,3469,3470,3471,3472,3473,3474,3475,3476,3477,3478,3479,3480,3481,3482,3584,3585,3586,3587,3588,3589,3590,3591,3592,3593,3594,3596,3599,3600,3601,3602,3603,3604,3605,3606,3607,3608,3609,3611,3712,3713,3714,3715,3716,3717,3718,3719,3720,3721,3722,3723,3724,3725,3726,3727,3728,3729,3730,3731,3732,3733,3734,3735,3736,3737,3738,3740,3840,3841,3842,3843,3844,3845,3846,3847,3848,3849,3850,3851,3852,3853,3854,3856,3857,3858,3859,3860,3861,3862,3863,3864,3865,3866,3867,3868,3869,3968,3969,3970,3971,3972,3973,3974,3975,3976,3977,3978,3979,3980,3981,3982,3983,3984,3985,3986,3987,3988,3989,3990,3991,3992,3993,3994,3995,3996,3997,3998,4096,4099,4101,4102,4103,4104,4105,4106,4107,4108,4109,4110,4111,4113,4114,4115,4116,4117,4118,4119,4120,4121,4122,4123,4124,4125,4126,4127,4224,4225,4226,4228,4231,4232,4233,4234,4235,4236,4237,4238,4239,4240,4241,4243,4245,4246,4247,4248,4249,4250,4251,4252,4253,4254,4255,4256,4352,4353,4354,4355,4356,4357,4358,4359,4360,4361,4362,4363,4364,4365,4366,4367,4368,4370,4371,4372,4373,4374,4375,4376,4377,4378,4379,4380,4381,4382,4383,4384,4385,4480,4481,4482,4483,4484,4485,4486,4487,4488,4489,4490,4491,4492,4493,4494,4495,4496,4497,4498,4500,4502,4503,4504,4505,4506,4507,4508,4509,4510,4511,4512,4513,4514,4608,4609,4610,4612,4615,4616,4617,4618,4619,4620,4621,4622,4623,4624,4625,4627,4629,4630,4631,4632,4633,4634,4635,4636,4637,4638,4639,4640,4642,4643,4736,4737,4738,4739,4740,4741,4742,4744,4745,4746,4747,4748,4749,4750,4751,4752,4753,4754,4755,4756,4757,4759,4760,4761,4762,4763,4764,4765,4766,4767,4768,4769,4770,4771,4772,4864,4865,4866,4867,4868,4869,4870,4871,4872,4873,4874,4875,4876,4877,4878,4879,4880,4881,4882,4884,4886,4887,4888,4889,4890,4891,4892,4893,4894,4895,4896,4897,4898,4900,4901,4992,4993,4994,4995,4996,4997,4998,4999,5000,5001,5002,5003,5004,5005,5006,5007,5008,5009,5010,5011,5012,5013,5014,5016,5017,5018,5019,5020,5021,5022,5023,5024,5025,5026,5027,5028,5029,5030,5120,5121,5122,5123,5124,5125,5126,5127,5128,5131,5133,5134,5135,5136,5137,5138,5139,5140,5141,5142,5143,5145,5146,5147,5148,5149,5150,5151,5152,5153,5154,5155,5156,5157,5158,5159,5248,5249,5250,5251,5252,5253,5254,5255,5256,5257,5258,5260,5263,5264,5265,5266,5267,5268,5269,5270,5271,5272,5273,5275,5277,5278,5279,5280,5281,5282,5283,5284,5285,5286,5287,5288,5376,5377,5378,5379,5380,5381,5382,5383,5384,5385,5386,5387,5388,5389,5390,5391,5392,5393,5394,5395,5396,5397,5398,5399,5400,5402,5403,5404,5405,5406,5407,5408,5409,5410,5411,5412,5413,5414,5415,5416,5417,5504,5505,5506,5507,5508,5509,5510,5511,5512,5513,5514,5515,5516,5517,5518,5519,5520,5521,5522,5523,5524,5525,5526,5527,5528,5529,5530,5532,5534,5535,5536,5537,5538,5539,5540,5541,5542,5543,5544,5545,5546,5632,5633,5634,5635,5636,5637,5638,5639,5640,5641,5642,5644,5647,5648,5649,5650,5651,5652,5653,5654,5655,5656,5657,5659,5661,5662,5663,5664,5665,5666,5667,5668,5669,5670,5671,5672,5674,5675,5760,5761,5762,5763,5764,5765,5766,5767,5768,5769,5770,5771,5772,5773,5774,5776,5777,5778,5779,5780,5781,5782,5783,5784,5785,5786,5787,5788,5789,5791,5792,5793,5794,5795,5796,5797,5798,5799,5800,5801,5802,5803,5804,5888,5889,5890,5891,5892,5893,5894,5895,5896,5897,5898,5899,5900,5901,5902,5903,5904,5905,5906,5907,5908,5909,5910,5911,5912,5913,5914,5916,5918,5919,5920,5921,5922,5923,5924,5925,5926,5927,5928,5929,5930,5932,5933,6016,6017,6018,6019,6020,6021,6022,6023,6024,6025,6026,6027,6028,6029,6030,6031,6032,6033,6034,6035,6036,6037,6038,6039,6040,6041,6042,6043,6044,6045,6046,6048,6049,6050,6051,6052,6053,6054,6055,6056,6057,6058,6059,6060,6061,6062,6144,6145,6146,6148,6151,6152,6153,6154,6155,6156,6157,6158,6159,6160,6161,6163,6165,6166,6167,6168,6169,6170,6171,6172,6173,6174,6175,6176,6178,6179,6181,6182,6183,6184,6185,6186,6187,6188,6189,6190,6191,6272,6273,6274,6275,6276,6277,6278,6279,6280,6281,6282,6283,6284,6285,6286,6287,6288,6289,6290,6292,6294,6295,6296,6297,6298,6299,6300,6301,6302,6303,6304,6305,6306,6308,6309,6311,6312,6313,6314,6315,6316,6317,6318,6319,6320,6400,6401,6402,6403,6404,6405,6406,6407,6408,6409,6410,6411,6412,6413,6414,6415,6416,6417,6418,6420,6422,6423,6424,6425,6426,6427,6428,6429,6430,6431,6432,6433,6434,6436,6437,6439,6440,6441,6442,6443,6444,6445,6446,6447,6448,6528,6529,6530,6531,6532,6533,6534,6535,6536,6537,6538,6539,6540,6541,6542,6543,6544,6545,6546,6547,6548,6549,6550,6551,6552,6553,6554,6555,6556,6557,6558,6559,6560,6561,6562,6563,6564,6565,6566,6567,6568,6569,6570,6571,6572,6573,6574,6575,6576,6577,6578,6656,6657,6658,6659,6660,6661,6662,6664,6665,6666,6667,6668,6669,6670,6671,6672,6673,6674,6675,6676,6677,6679,6680,6681,6682,6683,6684,6685,6686,6687,6688,6689,6690,6691,6692,6694,6695,6696,6697,6698,6699,6700,6701,6702,6703,6704,6705,6706,6707,6784,6785,6786,6787,6788,6789,6790,6791,6792,6793,6794,6795,6796,6797,6798,6799,6800,6801,6802,6803,6804,6805,6806,6808,6809,6810,6811,6812,6813,6814,6815,6816,6817,6818,6819,6820,6821,6822,6824,6825,6826,6827,6828,6829,6830,6831,6832,6833,6834,6835,6836,6912,6913,6914,6915,6916,6917,6918,6919,6920,6921,6922,6923,6924,6925,6926,6927,6928,6929,6930,6931,6932,6933,6934,6936,6937,6938,6939,6940,6941,6942,6943,6944,6945,6946,6947,6948,6949,6950,6952,6953,6954,6955,6956,6957,6958,6959,6960,6961,6962,6963,6964,7040,7041,7042,7043,7044,7045,7046,7047,7048,7049,7050,7051,7052,7053,7054,7055,7056,7057,7058,7059,7060,7061,7062,7063,7064,7065,7066,7067,7068,7069,7070,7071,7072,7073,7074,7075,7076,7077,7078,7079,7080,7081,7082,7083,7084,7085,7086,7087,7088,7089,7090,7091,7092,7093,7094,7168,7169,7170,7171,7172,7173,7174,7175,7176,7177,7178,7180,7183,7184,7185,7186,7187,7188,7189,7190,7191,7192,7193,7195,7197,7198,7199,7200,7201,7202,7203,7204,7205,7206,7207,7208,7210,7211,7213,7214,7215,7216,7217,7218,7219,7220,7221,7222,7223,7296,7297,7298,7299,7300,7301,7302,7303,7304,7305,7306,7307,7308,7309,7310,7311,7312,7313,7314,7315,7316,7317,7318,7319,7320,7321,7322,7324,7326,7327,7328,7329,7330,7331,7332,7333,7334,7335,7336,7337,7338,7340,7341,7343,7344,7345,7346,7347,7348,7349,7350,7351,7352,7424,7425,7426,7427,7428,7429,7430,7431,7432,7433,7434,7435,7436,7437,7438,7439,7440,7441,7442,7443,7444,7445,7446,7447,7448,7449,7450,7452,7454,7455,7456,7457,7458,7459,7460,7461,7462,7463,7464,7465,7466,7468,7469,7471,7472,7473,7474,7475,7476,7477,7478,7479,7480,7552,7553,7554,7555,7556,7557,7558,7559,7560,7561,7562,7563,7564,7565,7566,7567,7568,7569,7570,7571,7572,7573,7574,7575,7576,7577,7578,7579,7580,7581,7582,7583,7584,7585,7586,7587,7588,7589,7590,7591,7592,7593,7594,7595,7596,7597,7598,7599,7600,7601,7602,7603,7604,7605,7606,7607,7608,7609,7610,7680,7681,7682,7683,7684,7685,7686,7687,7688,7689,7690,7691,7692,7693,7694,7696,7697,7698,7699,7700,7701,7702,7703,7704,7705,7706,7707,7708,7709,7711,7712,7713,7714,7715,7716,7717,7718,7719,7720,7721,7722,7723,7724,7726,7727,7728,7729,7730,7731,7732,7733,7734,7735,7736,7737,7738,7739,7808,7809,7810,7811,7812,7813,7814,7815,7816,7817,7818,7819,7820,7821,7822,7823,7824,7825,7826,7827,7828,7829,7830,7831,7832,7833,7834,7835,7836,7837,7838,7840,7841,7842,7843,7844,7845,7846,7847,7848,7849,7850,7851,7852,7853,7854,7856,7857,7858,7859,7860,7861,7862,7863,7864,7865,7866,7867,7868,7936,7937,7938,7939,7940,7941,7942,7943,7944,7945,7946,7947,7948,7949,7950,7951,7952,7953,7954,7955,7956,7957,7958,7959,7960,7961,7962,7963,7964,7965,7966,7968,7969,7970,7971,7972,7973,7974,7975,7976,7977,7978,7979,7980,7981,7982,7984,7985,7986,7987,7988,7989,7990,7991,7992,7993,7994,7995,7996,8064,8065,8066,8067,8068,8069,8070,8071,8072,8073,8074,8075,8076,8077,8078,8079,8080,8081,8082,8083,8084,8085,8086,8087,8088,8089,8090,8091,8092,8093,8094,8095,8096,8097,8098,8099,8100,8101,8102,8103,8104,8105,8106,8107,8108,8109,8110,8111,8112,8113,8114,8115,8116,8117,8118,8119,8120,8121,8122,8123,8124,8125,8126,8192,8195,8197,8198,8199,8200,8201,8202,8203,8204,8205,8206,8207,8209,8210,8211,8212,8213,8214,8215,8216,8217,8218,8219,8220,8221,8222,8223,8225,8226,8227,8228,8229,8230,8231,8232,8233,8234,8235,8236,8237,8238,8239,8240,8241,8242,8243,8244,8245,8246,8247,8248,8249,8250,8251,8252,8253,8254,8255,8320,8321,8322,8324,8327,8328,8329,8330,8331,8332,8333,8334,8335,8336,8337,8339,8341,8342,8343,8344,8345,8346,8347,8348,8349,8350,8351,8352,8354,8355,8357,8358,8359,8360,8361,8362,8363,8364,8365,8366,8367,8369,8370,8371,8372,8373,8374,8375,8376,8377,8378,8379,8380,8381,8382,8383,8384,8448,8449,8450,8452,8455,8456,8457,8458,8459,8460,8461,8462,8463,8464,8465,8467,8469,8470,8471,8472,8473,8474,8475,8476,8477,8478,8479,8480,8482,8483,8485,8486,8487,8488,8489,8490,8491,8492,8493,8494,8495,8497,8498,8499,8500,8501,8502,8503,8504,8505,8506,8507,8508,8509,8510,8511,8512,8576,8577,8578,8579,8580,8581,8582,8584,8585,8586,8587,8588,8589,8590,8591,8592,8593,8594,8595,8596,8597,8599,8600,8601,8602,8603,8604,8605,8606,8607,8608,8609,8610,8611,8612,8614,8615,8616,8617,8618,8619,8620,8621,8622,8623,8624,8625,8626,8627,8629,8630,8631,8632,8633,8634,8635,8636,8637,8638,8639,8640,8641,8642,8704,8705,8706,8707,8708,8709,8710,8711,8712,8713,8714,8715,8716,8717,8718,8719,8720,8722,8723,8724,8725,8726,8727,8728,8729,8730,8731,8732,8733,8734,8735,8736,8737,8739,8740,8741,8742,8743,8744,8745,8746,8747,8748,8749,8750,8751,8752,8753,8754,8755,8756,8757,8758,8759,8760,8761,8762,8763,8764,8765,8766,8767,8768,8769,8770,8771,8832,8833,8834,8835,8836,8837,8838,8839,8840,8841,8842,8843,8844,8845,8846,8847,8848,8849,8850,8852,8854,8855,8856,8857,8858,8859,8860,8861,8862,8863,8864,8865,8866,8868,8869,8871,8872,8873,8874,8875,8876,8877,8878,8879,8880,8883,8884,8885,8886,8887,8888,8889,8890,8891,8892,8893,8894,8895,8896,8897,8898,8899,8900,8960,8961,8962,8963,8964,8965,8966,8967,8968,8969,8970,8971,8972,8973,8974,8975,8976,8977,8978,8980,8982,8983,8984,8985,8986,8987,8988,8989,8990,8991,8992,8993,8994,8996,8997,8999,9000,9001,9002,9003,9004,9005,9006,9007,9008,9011,9012,9013,9014,9015,9016,9017,9018,9019,9020,9021,9022,9023,9024,9025,9026,9027,9028,9088,9089,9090,9091,9092,9093,9094,9095,9096,9097,9098,9099,9100,9101,9102,9103,9104,9105,9106,9107,9108,9109,9110,9112,9113,9114,9115,9116,9117,9118,9119,9120,9121,9122,9123,9124,9125,9126,9128,9129,9130,9131,9132,9133,9134,9135,9136,9137,9138,9139,9140,9143,9144,9145,9146,9147,9148,9149,9150,9151,9152,9153,9154,9155,9156,9157,9158,9216,9217,9218,9219,9220,9221,9222,9223,9224,9227,9229,9230,9231,9232,9233,9234,9235,9236,9237,9238,9239,9241,9242,9243,9244,9245,9246,9247,9248,9249,9250,9251,9252,9253,9254,9255,9257,9258,9259,9260,9261,9262,9263,9264,9265,9266,9267,9268,9269,9270,9271,9272,9273,9274,9275,9276,9277,9278,9279,9280,9281,9282,9283,9284,9285,9286,9287,9344,9345,9346,9347,9348,9349,9350,9351,9352,9353,9354,9356,9359,9360,9361,9362,9363,9364,9365,9366,9367,9368,9369,9371,9373,9374,9375,9376,9377,9378,9379,9380,9381,9382,9383,9384,9386,9387,9389,9390,9391,9392,9393,9394,9395,9396,9397,9398,9399,9401,9402,9403,9404,9405,9406,9407,9408,9409,9410,9411,9412,9413,9414,9415,9416,9472,9473,9474,9475,9476,9477,9478,9479,9480,9481,9482,9484,9487,9488,9489,9490,9491,9492,9493,9494,9495,9496,9497,9499,9501,9502,9503,9504,9505,9506,9507,9508,9509,9510,9511,9512,9514,9515,9517,9518,9519,9520,9521,9522,9523,9524,9525,9526,9527,9529,9530,9531,9532,9533,9534,9535,9536,9537,9538,9539,9540,9541,9542,9543,9544,9600,9601,9602,9603,9604,9605,9606,9607,9608,9609,9610,9611,9612,9613,9614,9616,9617,9618,9619,9620,9621,9622,9623,9624,9625,9626,9627,9628,9629,9631,9632,9633,9634,9635,9636,9637,9638,9639,9640,9641,9642,9643,9644,9646,9647,9648,9649,9650,9651,9652,9653,9654,9655,9656,9657,9658,9659,9661,9662,9663,9664,9665,9666,9667,9668,9669,9670,9671,9672,9673,9674,9728,9729,9730,9731,9732,9733,9734,9735,9736,9737,9738,9739,9740,9741,9742,9743,9744,9745,9746,9747,9748,9749,9750,9751,9752,9754,9755,9756,9757,9758,9759,9760,9761,9762,9763,9764,9765,9766,9767,9768,9769,9771,9772,9773,9774,9775,9776,9777,9778,9779,9780,9781,9782,9783,9784,9785,9786,9787,9788,9789,9790,9791,9792,9793,9794,9795,9796,9797,9798,9799,9800,9801,9802,9803,9856,9857,9858,9859,9860,9861,9862,9863,9864,9865,9866,9867,9868,9869,9870,9871,9872,9873,9874,9875,9876,9877,9878,9879,9880,9881,9882,9884,9886,9887,9888,9889,9890,9891,9892,9893,9894,9895,9896,9897,9898,9900,9901,9903,9904,9905,9906,9907,9908,9909,9910,9911,9912,9915,9916,9917,9918,9919,9920,9921,9922,9923,9924,9925,9926,9927,9928,9929,9930,9931,9932,9984,9985,9986,9987,9988,9989,9990,9991,9992,9993,9994,9995,9996,9997,9998,9999,10000,10001,10002,10003,10004,10005,10006,10007,10008,10009,10010,10012,10014,10015,10016,10017,10018,10019,10020,10021,10022,10023,10024,10025,10026,10028,10029,10031,10032,10033,10034,10035,10036,10037,10038,10039,10040,10043,10044,10045,10046,10047,10048,10049,10050,10051,10052,10053,10054,10055,10056,10057,10058,10059,10060,10112,10113,10114,10115,10116,10117,10118,10119,10120,10121,10122,10123,10124,10125,10126,10127,10128,10129,10130,10131,10132,10133,10134,10135,10136,10137,10138,10139,10140,10141,10142,10144,10145,10146,10147,10148,10149,10150,10151,10152,10153,10154,10155,10156,10157,10158,10160,10161,10162,10163,10164,10165,10166,10167,10168,10169,10170,10171,10172,10175,10176,10177,10178,10179,10180,10181,10182,10183,10184,10185,10186,10187,10188,10189,10190,10240,10241,10242,10244,10247,10248,10249,10250,10251,10252,10253,10254,10255,10256,10257,10259,10261,10262,10263,10264,10265,10266,10267,10268,10269,10270,10271,10272,10274,10275,10277,10278,10279,10280,10281,10282,10283,10284,10285,10286,10287,10289,10290,10291,10292,10293,10294,10295,10296,10297,10298,10299,10300,10301,10302,10303,10304,10307,10308,10309,10310,10311,10312,10313,10314,10315,10316,10317,10318,10319,10368,10369,10370,10371,10372,10373,10374,10375,10376,10377,10378,10379,10380,10381,10382,10383,10384,10385,10386,10388,10390,10391,10392,10393,10394,10395,10396,10397,10398,10399,10400,10401,10402,10404,10405,10407,10408,10409,10410,10411,10412,10413,10414,10415,10416,10419,10420,10421,10422,10423,10424,10425,10426,10427,10428,10429,10430,10431,10432,10433,10434,10435,10436,10439,10440,10441,10442,10443,10444,10445,10446,10447,10448,10496,10497,10498,10499,10500,10501,10502,10504,10505,10506,10507,10508,10509,10510,10511,10512,10513,10514,10515,10516,10517,10519,10520,10521,10522,10523,10524,10525,10526,10527,10528,10529,10530,10531,10532,10534,10535,10536,10537,10538,10539,10540,10541,10542,10543,10544,10545,10546,10547,10549,10550,10551,10552,10553,10554,10555,10556,10557,10558,10559,10560,10561,10562,10564,10565,10566,10567,10568,10569,10570,10571,10572,10573,10574,10575,10576,10577,10624,10625,10626,10627,10628,10629,10630,10631,10632,10633,10634,10635,10636,10637,10638,10639,10640,10641,10642,10643,10644,10645,10646,10648,10649,10650,10651,10652,10653,10654,10655,10656,10657,10658,10659,10660,10661,10662,10664,10665,10666,10667,10668,10669,10670,10671,10672,10673,10674,10675,10676,10679,10680,10681,10682,10683,10684,10685,10686,10687,10688,10689,10690,10691,10692,10693,10694,10696,10697,10698,10699,10700,10701,10702,10703,10704,10705,10706,10752,10753,10754,10755,10756,10757,10758,10759,10760,10761,10762,10763,10764,10765,10766,10767,10768,10769,10770,10772,10774,10775,10776,10777,10778,10779,10780,10781,10782,10783,10784,10785,10786,10788,10789,10791,10792,10793,10794,10795,10796,10797,10798,10799,10800,10803,10804,10805,10806,10807,10808,10809,10810,10811,10812,10813,10814,10815,10816,10817,10818,10819,10820,10823,10824,10825,10826,10827,10828,10829,10830,10831,10832,10834,10835,10880,10881,10882,10883,10884,10885,10886,10887,10888,10889,10890,10891,10892,10893,10894,10895,10896,10897,10898,10899,10900,10901,10902,10903,10904,10905,10906,10907,10908,10909,10910,10911,10912,10913,10914,10915,10916,10917,10918,10919,10920,10921,10922,10923,10924,10925,10926,10927,10928,10929,10930,10932,10933,10934,10935,10936,10937,10938,10939,10940,10941,10942,10943,10944,10945,10946,10947,10948,10949,10950,10951,10952,10953,10954,10955,10956,10957,10958,10959,10960,10961,10962,10963,10964,11008,11009,11010,11011,11012,11013,11014,11015,11016,11017,11018,11019,11020,11021,11022,11023,11024,11025,11026,11027,11028,11029,11030,11032,11033,11034,11035,11036,11037,11038,11039,11040,11041,11042,11043,11044,11045,11046,11048,11049,11050,11051,11052,11053,11054,11055,11056,11057,11058,11059,11060,11063,11064,11065,11066,11067,11068,11069,11070,11071,11072,11073,11074,11075,11076,11077,11078,11080,11081,11082,11083,11084,11085,11086,11087,11088,11089,11090,11092,11093,11136,11137,11138,11139,11140,11141,11142,11143,11144,11145,11146,11147,11148,11149,11150,11151,11152,11153,11154,11155,11156,11157,11158,11159,11160,11161,11162,11163,11164,11165,11166,11167,11168,11169,11170,11171,11172,11173,11174,11175,11176,11177,11178,11179,11180,11181,11182,11183,11184,11185,11186,11187,11188,11189,11190,11192,11193,11194,11195,11196,11197,11198,11199,11200,11201,11202,11203,11204,11205,11206,11207,11208,11209,11210,11211,11212,11213,11214,11215,11216,11217,11218,11219,11220,11221,11222,11264,11265,11266,11267,11268,11269,11270,11271,11272,11273,11274,11276,11279,11280,11281,11282,11283,11284,11285,11286,11287,11288,11289,11291,11293,11294,11295,11296,11297,11298,11299,11300,11301,11302,11303,11304,11306,11307,11309,11310,11311,11312,11313,11314,11315,11316,11317,11318,11319,11321,11322,11323,11324,11325,11326,11327,11328,11329,11330,11331,11332,11333,11334,11335,11336,11339,11340,11341,11342,11343,11344,11345,11346,11347,11348,11349,11350,11351,11392,11393,11394,11395,11396,11397,11398,11399,11400,11401,11402,11403,11404,11405,11406,11407,11408,11409,11410,11411,11412,11413,11414,11415,11416,11417,11418,11420,11422,11423,11424,11425,11426,11427,11428,11429,11430,11431,11432,11433,11434,11436,11437,11439,11440,11441,11442,11443,11444,11445,11446,11447,11448,11451,11452,11453,11454,11455,11456,11457,11458,11459,11460,11461,11462,11463,11464,11465,11466,11467,11468,11471,11472,11473,11474,11475,11476,11477,11478,11479,11480,11520,11521,11522,11523,11524,11525,11526,11527,11528,11529,11530,11531,11532,11533,11534,11536,11537,11538,11539,11540,11541,11542,11543,11544,11545,11546,11547,11548,11549,11551,11552,11553,11554,11555,11556,11557,11558,11559,11560,11561,11562,11563,11564,11566,11567,11568,11569,11570,11571,11572,11573,11574,11575,11576,11577,11578,11579,11581,11582,11583,11584,11585,11586,11587,11588,11589,11590,11591,11592,11593,11594,11596,11597,11598,11599,11600,11601,11602,11603,11604,11605,11606,11607,11608,11609,11648,11649,11650,11651,11652,11653,11654,11655,11656,11657,11658,11659,11660,11661,11662,11663,11664,11665,11666,11667,11668,11669,11670,11671,11672,11673,11674,11675,11676,11677,11678,11680,11681,11682,11683,11684,11685,11686,11687,11688,11689,11690,11691,11692,11693,11694,11696,11697,11698,11699,11700,11701,11702,11703,11704,11705,11706,11707,11708,11711,11712,11713,11714,11715,11716,11717,11718,11719,11720,11721,11722,11723,11724,11725,11726,11728,11729,11730,11731,11732,11733,11734,11735,11736,11737,11738,11776,11777,11778,11779,11780,11781,11782,11783,11784,11785,11786,11787,11788,11789,11790,11791,11792,11793,11794,11795,11796,11797,11798,11799,11800,11801,11802,11804,11806,11807,11808,11809,11810,11811,11812,11813,11814,11815,11816,11817,11818,11820,11821,11823,11824,11825,11826,11827,11828,11829,11830,11831,11832,11835,11836,11837,11838,11839,11840,11841,11842,11843,11844,11845,11846,11847,11848,11849,11850,11851,11852,11855,11856,11857,11858,11859,11860,11861,11862,11863,11864,11866,11867,11904,11905,11906,11907,11908,11909,11910,11911,11912,11913,11914,11915,11916,11917,11918,11919,11920,11921,11922,11923,11924,11925,11926,11927,11928,11929,11930,11931,11932,11933,11934,11935,11936,11937,11938,11939,11940,11941,11942,11943,11944,11945,11946,11947,11948,11949,11950,11951,11952,11953,11954,11955,11956,11957,11958,11959,11960,11961,11962,11964,11965,11966,11967,11968,11969,11970,11971,11972,11973,11974,11975,11976,11977,11978,11979,11980,11981,11982,11983,11984,11985,11986,11987,11988,11989,11990,11991,11992,11993,11994,11995,11996,12032,12033,12034,12035,12036,12037,12038,12039,12040,12041,12042,12043,12044,12045,12046,12047,12048,12049,12050,12051,12052,12053,12054,12055,12056,12057,12058,12059,12060,12061,12062,12064,12065,12066,12067,12068,12069,12070,12071,12072,12073,12074,12075,12076,12077,12078,12080,12081,12082,12083,12084,12085,12086,12087,12088,12089,12090,12091,12092,12095,12096,12097,12098,12099,12100,12101,12102,12103,12104,12105,12106,12107,12108,12109,12110,12112,12113,12114,12115,12116,12117,12118,12119,12120,12121,12122,12124,12125,12160,12161,12162,12163,12164,12165,12166,12167,12168,12169,12170,12171,12172,12173,12174,12175,12176,12177,12178,12179,12180,12181,12182,12183,12184,12185,12186,12187,12188,12189,12190,12191,12192,12193,12194,12195,12196,12197,12198,12199,12200,12201,12202,12203,12204,12205,12206,12207,12208,12209,12210,12211,12212,12213,12214,12215,12216,12217,12218,12219,12220,12221,12222,12224,12225,12226,12227,12228,12229,12230,12231,12232,12233,12234,12235,12236,12237,12238,12239,12240,12241,12242,12243,12244,12245,12246,12247,12248,12249,12250,12251,12252,12253,12254,12288,12289,12290,12292,12295,12296,12297,12298,12299,12300,12301,12302,12303,12304,12305,12307,12309,12310,12311,12312,12313,12314,12315,12316,12317,12318,12319,12320,12322,12323,12325,12326,12327,12328,12329,12330,12331,12332,12333,12334,12335,12337,12338,12339,12340,12341,12342,12343,12344,12345,12346,12347,12348,12349,12350,12351,12352,12355,12356,12357,12358,12359,12360,12361,12362,12363,12364,12365,12366,12367,12369,12370,12371,12372,12373,12374,12375,12376,12377,12378,12379,12380,12381,12382,12383,12416,12417,12418,12419,12420,12421,12422,12424,12425,12426,12427,12428,12429,12430,12431,12432,12433,12434,12435,12436,12437,12439,12440,12441,12442,12443,12444,12445,12446,12447,12448,12449,12450,12451,12452,12454,12455,12456,12457,12458,12459,12460,12461,12462,12463,12464,12465,12466,12467,12469,12470,12471,12472,12473,12474,12475,12476,12477,12478,12479,12480,12481,12482,12484,12485,12486,12487,12488,12489,12490,12491,12492,12493,12494,12495,12496,12497,12499,12500,12501,12502,12503,12504,12505,12506,12507,12508,12509,12510,12511,12512,12544,12545,12546,12547,12548,12549,12550,12551,12552,12553,12554,12555,12556,12557,12558,12559,12560,12561,12562,12564,12566,12567,12568,12569,12570,12571,12572,12573,12574,12575,12576,12577,12578,12580,12581,12583,12584,12585,12586,12587,12588,12589,12590,12591,12592,12595,12596,12597,12598,12599,12600,12601,12602,12603,12604,12605,12606,12607,12608,12609,12610,12611,12612,12615,12616,12617,12618,12619,12620,12621,12622,12623,12624,12626,12627,12629,12630,12631,12632,12633,12634,12635,12636,12637,12638,12639,12640,12641,12672,12673,12674,12675,12676,12677,12678,12679,12680,12681,12682,12683,12684,12685,12686,12687,12688,12689,12690,12691,12692,12693,12694,12696,12697,12698,12699,12700,12701,12702,12703,12704,12705,12706,12707,12708,12709,12710,12712,12713,12714,12715,12716,12717,12718,12719,12720,12721,12722,12723,12724,12727,12728,12729,12730,12731,12732,12733,12734,12735,12736,12737,12738,12739,12740,12741,12742,12744,12745,12746,12747,12748,12749,12750,12751,12752,12753,12754,12756,12757,12759,12760,12761,12762,12763,12764,12765,12766,12767,12768,12769,12770,12800,12801,12802,12803,12804,12805,12806,12807,12808,12809,12810,12811,12812,12813,12814,12815,12816,12817,12818,12820,12822,12823,12824,12825,12826,12827,12828,12829,12830,12831,12832,12833,12834,12836,12837,12839,12840,12841,12842,12843,12844,12845,12846,12847,12848,12851,12852,12853,12854,12855,12856,12857,12858,12859,12860,12861,12862,12863,12864,12865,12866,12867,12868,12871,12872,12873,12874,12875,12876,12877,12878,12879,12880,12882,12883,12885,12886,12887,12888,12889,12890,12891,12892,12893,12894,12895,12896,12897,12899,12928,12929,12930,12931,12932,12933,12934,12935,12936,12937,12938,12939,12940,12941,12942,12943,12944,12945,12946,12947,12948,12949,12950,12952,12953,12954,12955,12956,12957,12958,12959,12960,12961,12962,12963,12964,12965,12966,12968,12969,12970,12971,12972,12973,12974,12975,12976,12977,12978,12979,12980,12983,12984,12985,12986,12987,12988,12989,12990,12991,12992,12993,12994,12995,12996,12997,12998,13000,13001,13002,13003,13004,13005,13006,13007,13008,13009,13010,13012,13013,13015,13016,13017,13018,13019,13020,13021,13022,13023,13024,13025,13026,13028,13056,13057,13058,13059,13060,13061,13062,13063,13064,13065,13066,13067,13068,13069,13070,13071,13072,13073,13074,13075,13076,13077,13078,13079,13080,13081,13082,13083,13084,13085,13086,13087,13088,13089,13090,13091,13092,13093,13094,13095,13096,13097,13098,13099,13100,13101,13102,13103,13104,13105,13106,13108,13109,13110,13111,13112,13113,13114,13115,13116,13117,13118,13119,13120,13121,13122,13123,13124,13125,13126,13127,13128,13129,13130,13131,13132,13133,13134,13135,13136,13137,13138,13139,13140,13142,13143,13144,13145,13146,13147,13148,13149,13150,13151,13152,13153,13154,13155,13156,13157,13184,13185,13186,13187,13188,13189,13190,13191,13192,13193,13194,13195,13196,13197,13198,13199,13200,13201,13202,13203,13204,13205,13206,13207,13208,13209,13210,13211,13212,13213,13214,13215,13216,13217,13218,13219,13220,13221,13222,13223,13224,13225,13226,13227,13228,13229,13230,13231,13232,13233,13234,13235,13236,13237,13238,13240,13241,13242,13243,13244,13245,13246,13247,13248,13249,13250,13251,13252,13253,13254,13255,13256,13257,13258,13259,13260,13261,13262,13263,13264,13265,13266,13267,13268,13269,13270,13272,13273,13274,13275,13276,13277,13278,13279,13280,13281,13282,13283,13284,13285,13286,13312,13313,13314,13315,13316,13317,13318,13319,13320,13321,13322,13324,13327,13328,13329,13330,13331,13332,13333,13334,13335,13336,13337,13339,13341,13342,13343,13344,13345,13346,13347,13348,13349,13350,13351,13352,13354,13355,13357,13358,13359,13360,13361,13362,13363,13364,13365,13366,13367,13369,13370,13371,13372,13373,13374,13375,13376,13377,13378,13379,13380,13381,13382,13383,13384,13387,13388,13389,13390,13391,13392,13393,13394,13395,13396,13397,13398,13399,13401,13402,13403,13404,13405,13406,13407,13408,13409,13410,13411,13412,13413,13414,13415,13440,13441,13442,13443,13444,13445,13446,13447,13448,13449,13450,13451,13452,13453,13454,13456,13457,13458,13459,13460,13461,13462,13463,13464,13465,13466,13467,13468,13469,13471,13472,13473,13474,13475,13476,13477,13478,13479,13480,13481,13482,13483,13484,13486,13487,13488,13489,13490,13491,13492,13493,13494,13495,13496,13497,13498,13499,13501,13502,13503,13504,13505,13506,13507,13508,13509,13510,13511,13512,13513,13514,13516,13517,13518,13519,13520,13521,13522,13523,13524,13525,13526,13527,13528,13529,13531,13532,13533,13534,13535,13536,13537,13538,13539,13540,13541,13542,13543,13544,13568,13569,13570,13571,13572,13573,13574,13575,13576,13577,13578,13579,13580,13581,13582,13583,13584,13585,13586,13587,13588,13589,13590,13591,13592,13593,13594,13596,13598,13599,13600,13601,13602,13603,13604,13605,13606,13607,13608,13609,13610,13612,13613,13615,13616,13617,13618,13619,13620,13621,13622,13623,13624,13627,13628,13629,13630,13631,13632,13633,13634,13635,13636,13637,13638,13639,13640,13641,13642,13643,13644,13647,13648,13649,13650,13651,13652,13653,13654,13655,13656,13658,13659,13661,13662,13663,13664,13665,13666,13667,13668,13669,13670,13671,13672,13673,13696,13697,13698,13699,13700,13701,13702,13703,13704,13705,13706,13707,13708,13709,13710,13711,13712,13713,13714,13715,13716,13717,13718,13719,13720,13721,13722,13723,13724,13725,13726,13728,13729,13730,13731,13732,13733,13734,13735,13736,13737,13738,13739,13740,13741,13742,13744,13745,13746,13747,13748,13749,13750,13751,13752,13753,13754,13755,13756,13759,13760,13761,13762,13763,13764,13765,13766,13767,13768,13769,13770,13771,13772,13773,13774,13776,13777,13778,13779,13780,13781,13782,13783,13784,13785,13786,13788,13789,13791,13792,13793,13794,13795,13796,13797,13798,13799,13800,13801,13802,13824,13825,13826,13827,13828,13829,13830,13831,13832,13833,13834,13835,13836,13837,13838,13839,13840,13841,13842,13843,13844,13845,13846,13847,13848,13849,13850,13852,13854,13855,13856,13857,13858,13859,13860,13861,13862,13863,13864,13865,13866,13868,13869,13871,13872,13873,13874,13875,13876,13877,13878,13879,13880,13883,13884,13885,13886,13887,13888,13889,13890,13891,13892,13893,13894,13895,13896,13897,13898,13899,13900,13903,13904,13905,13906,13907,13908,13909,13910,13911,13912,13914,13915,13917,13918,13919,13920,13921,13922,13923,13924,13925,13926,13927,13928,13929,13931,13952,13953,13954,13955,13956,13957,13958,13959,13960,13961,13962,13963,13964,13965,13966,13967,13968,13969,13970,13971,13972,13973,13974,13975,13976,13977,13978,13979,13980,13981,13982,13984,13985,13986,13987,13988,13989,13990,13991,13992,13993,13994,13995,13996,13997,13998,14000,14001,14002,14003,14004,14005,14006,14007,14008,14009,14010,14011,14012,14015,14016,14017,14018,14019,14020,14021,14022,14023,14024,14025,14026,14027,14028,14029,14030,14032,14033,14034,14035,14036,14037,14038,14039,14040,14041,14042,14044,14045,14047,14048,14049,14050,14051,14052,14053,14054,14055,14056,14057,14058,14060,14080,14081,14082,14083,14084,14085,14086,14087,14088,14089,14090,14091,14092,14093,14094,14095,14096,14097,14098,14099,14100,14101,14102,14103,14104,14105,14106,14107,14108,14109,14110,14111,14112,14113,14114,14115,14116,14117,14118,14119,14120,14121,14122,14123,14124,14125,14126,14127,14128,14129,14130,14131,14132,14133,14134,14135,14136,14137,14138,14140,14141,14142,14143,14144,14145,14146,14147,14148,14149,14150,14151,14152,14153,14154,14155,14156,14157,14158,14159,14160,14161,14162,14163,14164,14165,14166,14167,14168,14169,14170,14171,14172,14174,14175,14176,14177,14178,14179,14180,14181,14182,14183,14184,14185,14186,14187,14188,14189,14208,14209,14210,14211,14212,14213,14214,14215,14216,14217,14218,14219,14220,14221,14222,14223,14224,14225,14226,14227,14228,14229,14230,14231,14232,14233,14234,14235,14236,14237,14238,14239,14240,14241,14242,14243,14244,14245,14246,14247,14248,14249,14250,14251,14252,14253,14254,14255,14256,14257,14258,14259,14260,14261,14262,14263,14264,14265,14266,14267,14268,14269,14270,14272,14273,14274,14275,14276,14277,14278,14279,14280,14281,14282,14283,14284,14285,14286,14287,14288,14289,14290,14291,14292,14293,14294,14295,14296,14297,14298,14299,14300,14301,14302,14304,14305,14306,14307,14308,14309,14310,14311,14312,14313,14314,14315,14316,14317,14318,14336,14337,14338,14339,14340,14341,14342,14344,14345,14346,14347,14348,14349,14350,14351,14352,14353,14354,14355,14356,14357,14359,14360,14361,14362,14363,14364,14365,14366,14367,14368,14369,14370,14371,14372,14374,14375,14376,14377,14378,14379,14380,14381,14382,14383,14384,14385,14386,14387,14389,14390,14391,14392,14393,14394,14395,14396,14397,14398,14399,14400,14401,14402,14404,14405,14406,14407,14408,14409,14410,14411,14412,14413,14414,14415,14416,14417,14419,14420,14421,14422,14423,14424,14425,14426,14427,14428,14429,14430,14431,14432,14434,14435,14436,14437,14438,14439,14440,14441,14442,14443,14444,14445,14446,14447,14464,14465,14466,14467,14468,14469,14470,14471,14472,14473,14474,14475,14476,14477,14478,14479,14480,14481,14482,14483,14484,14485,14486,14488,14489,14490,14491,14492,14493,14494,14495,14496,14497,14498,14499,14500,14501,14502,14504,14505,14506,14507,14508,14509,14510,14511,14512,14513,14514,14515,14516,14519,14520,14521,14522,14523,14524,14525,14526,14527,14528,14529,14530,14531,14532,14533,14534,14536,14537,14538,14539,14540,14541,14542,14543,14544,14545,14546,14548,14549,14551,14552,14553,14554,14555,14556,14557,14558,14559,14560,14561,14562,14564,14566,14567,14568,14569,14570,14571,14572,14573,14574,14575,14576,14592,14593,14594,14595,14596,14597,14598,14599,14600,14601,14602,14603,14604,14605,14606,14607,14608,14609,14610,14611,14612,14613,14614,14616,14617,14618,14619,14620,14621,14622,14623,14624,14625,14626,14627,14628,14629,14630,14632,14633,14634,14635,14636,14637,14638,14639,14640,14641,14642,14643,14644,14647,14648,14649,14650,14651,14652,14653,14654,14655,14656,14657,14658,14659,14660,14661,14662,14664,14665,14666,14667,14668,14669,14670,14671,14672,14673,14674,14676,14677,14679,14680,14681,14682,14683,14684,14685,14686,14687,14688,14689,14690,14692,14694,14695,14696,14697,14698,14699,14700,14701,14702,14703,14704,14720,14721,14722,14723,14724,14725,14726,14727,14728,14729,14730,14731,14732,14733,14734,14735,14736,14737,14738,14739,14740,14741,14742,14743,14744,14745,14746,14747,14748,14749,14750,14751,14752,14753,14754,14755,14756,14757,14758,14759,14760,14761,14762,14763,14764,14765,14766,14767,14768,14769,14770,14771,14772,14773,14774,14776,14777,14778,14779,14780,14781,14782,14783,14784,14785,14786,14787,14788,14789,14790,14791,14792,14793,14794,14795,14796,14797,14798,14799,14800,14801,14802,14803,14804,14805,14806,14808,14809,14810,14811,14812,14813,14814,14815,14816,14817,14818,14819,14820,14821,14822,14824,14825,14826,14827,14828,14829,14830,14831,14832,14833,14834,14848,14849,14850,14851,14852,14853,14854,14855,14856,14857,14858,14859,14860,14861,14862,14863,14864,14865,14866,14867,14868,14869,14870,14872,14873,14874,14875,14876,14877,14878,14879,14880,14881,14882,14883,14884,14885,14886,14888,14889,14890,14891,14892,14893,14894,14895,14896,14897,14898,14899,14900,14903,14904,14905,14906,14907,14908,14909,14910,14911,14912,14913,14914,14915,14916,14917,14918,14920,14921,14922,14923,14924,14925,14926,14927,14928,14929,14930,14932,14933,14935,14936,14937,14938,14939,14940,14941,14942,14943,14944,14945,14946,14948,14950,14951,14952,14953,14954,14955,14956,14957,14958,14959,14960,14963,14976,14977,14978,14979,14980,14981,14982,14983,14984,14985,14986,14987,14988,14989,14990,14991,14992,14993,14994,14995,14996,14997,14998,14999,15000,15001,15002,15003,15004,15005,15006,15007,15008,15009,15010,15011,15012,15013,15014,15015,15016,15017,15018,15019,15020,15021,15022,15023,15024,15025,15026,15027,15028,15029,15030,15032,15033,15034,15035,15036,15037,15038,15039,15040,15041,15042,15043,15044,15045,15046,15047,15048,15049,15050,15051,15052,15053,15054,15055,15056,15057,15058,15059,15060,15061,15062,15064,15065,15066,15067,15068,15069,15070,15071,15072,15073,15074,15075,15076,15077,15078,15080,15081,15082,15083,15084,15085,15086,15087,15088,15089,15090,15092,15104,15105,15106,15107,15108,15109,15110,15111,15112,15113,15114,15115,15116,15117,15118,15119,15120,15121,15122,15123,15124,15125,15126,15127,15128,15129,15130,15131,15132,15133,15134,15135,15136,15137,15138,15139,15140,15141,15142,15143,15144,15145,15146,15147,15148,15149,15150,15151,15152,15153,15154,15155,15156,15157,15158,15160,15161,15162,15163,15164,15165,15166,15167,15168,15169,15170,15171,15172,15173,15174,15175,15176,15177,15178,15179,15180,15181,15182,15183,15184,15185,15186,15187,15188,15189,15190,15192,15193,15194,15195,15196,15197,15198,15199,15200,15201,15202,15203,15204,15205,15206,15208,15209,15210,15211,15212,15213,15214,15215,15216,15217,15218,15220,15232,15233,15234,15235,15236,15237,15238,15239,15240,15241,15242,15243,15244,15245,15246,15247,15248,15249,15250,15251,15252,15253,15254,15255,15256,15257,15258,15259,15260,15261,15262,15263,15264,15265,15266,15267,15268,15269,15270,15271,15272,15273,15274,15275,15276,15277,15278,15279,15280,15281,15282,15283,15284,15285,15286,15287,15288,15289,15290,15291,15292,15293,15294,15295,15296,15297,15298,15299,15300,15301,15302,15303,15304,15305,15306,15307,15308,15309,15310,15311,15312,15313,15314,15315,15316,15317,15318,15319,15320,15321,15322,15323,15324,15325,15326,15327,15328,15329,15330,15331,15332,15333,15334,15335,15336,15337,15338,15339,15340,15341,15342,15343,15344,15345,15346,15347,15348,15349,15350,15360,15361,15362,15363,15364,15365,15366,15367,15368,15369,15370,15371,15372,15373,15374,15376,15377,15378,15379,15380,15381,15382,15383,15384,15385,15386,15387,15388,15389,15391,15392,15393,15394,15395,15396,15397,15398,15399,15400,15401,15402,15403,15404,15406,15407,15408,15409,15410,15411,15412,15413,15414,15415,15416,15417,15418,15419,15421,15422,15423,15424,15425,15426,15427,15428,15429,15430,15431,15432,15433,15434,15436,15437,15438,15439,15440,15441,15442,15443,15444,15445,15446,15447,15448,15449,15451,15452,15453,15454,15455,15456,15457,15458,15459,15460,15461,15462,15463,15464,15466,15467,15468,15469,15470,15471,15472,15473,15474,15475,15476,15477,15478,15479,15488,15489,15490,15491,15492,15493,15494,15495,15496,15497,15498,15499,15500,15501,15502,15503,15504,15505,15506,15507,15508,15509,15510,15511,15512,15513,15514,15515,15516,15517,15518,15520,15521,15522,15523,15524,15525,15526,15527,15528,15529,15530,15531,15532,15533,15534,15536,15537,15538,15539,15540,15541,15542,15543,15544,15545,15546,15547,15548,15551,15552,15553,15554,15555,15556,15557,15558,15559,15560,15561,15562,15563,15564,15565,15566,15568,15569,15570,15571,15572,15573,15574,15575,15576,15577,15578,15580,15581,15583,15584,15585,15586,15587,15588,15589,15590,15591,15592,15593,15594,15596,15598,15599,15600,15601,15602,15603,15604,15605,15606,15607,15608,15616,15617,15618,15619,15620,15621,15622,15623,15624,15625,15626,15627,15628,15629,15630,15631,15632,15633,15634,15635,15636,15637,15638,15639,15640,15641,15642,15643,15644,15645,15646,15648,15649,15650,15651,15652,15653,15654,15655,15656,15657,15658,15659,15660,15661,15662,15664,15665,15666,15667,15668,15669,15670,15671,15672,15673,15674,15675,15676,15679,15680,15681,15682,15683,15684,15685,15686,15687,15688,15689,15690,15691,15692,15693,15694,15696,15697,15698,15699,15700,15701,15702,15703,15704,15705,15706,15708,15709,15711,15712,15713,15714,15715,15716,15717,15718,15719,15720,15721,15722,15724,15726,15727,15728,15729,15730,15731,15732,15733,15734,15735,15736,15744,15745,15746,15747,15748,15749,15750,15751,15752,15753,15754,15755,15756,15757,15758,15759,15760,15761,15762,15763,15764,15765,15766,15767,15768,15769,15770,15771,15772,15773,15774,15775,15776,15777,15778,15779,15780,15781,15782,15783,15784,15785,15786,15787,15788,15789,15790,15791,15792,15793,15794,15795,15796,15797,15798,15799,15800,15801,15802,15803,15804,15805,15806,15808,15809,15810,15811,15812,15813,15814,15815,15816,15817,15818,15819,15820,15821,15822,15823,15824,15825,15826,15827,15828,15829,15830,15831,15832,15833,15834,15835,15836,15837,15838,15840,15841,15842,15843,15844,15845,15846,15847,15848,15849,15850,15851,15852,15853,15854,15856,15857,15858,15859,15860,15861,15862,15863,15864,15865,15866,15872,15873,15874,15875,15876,15877,15878,15879,15880,15881,15882,15883,15884,15885,15886,15887,15888,15889,15890,15891,15892,15893,15894,15895,15896,15897,15898,15899,15900,15901,15902,15904,15905,15906,15907,15908,15909,15910,15911,15912,15913,15914,15915,15916,15917,15918,15920,15921,15922,15923,15924,15925,15926,15927,15928,15929,15930,15931,15932,15935,15936,15937,15938,15939,15940,15941,15942,15943,15944,15945,15946,15947,15948,15949,15950,15952,15953,15954,15955,15956,15957,15958,15959,15960,15961,15962,15964,15965,15967,15968,15969,15970,15971,15972,15973,15974,15975,15976,15977,15978,15980,15982,15983,15984,15985,15986,15987,15988,15989,15990,15991,15992,15995,16000,16001,16002,16003,16004,16005,16006,16007,16008,16009,16010,16011,16012,16013,16014,16015,16016,16017,16018,16019,16020,16021,16022,16023,16024,16025,16026,16027,16028,16029,16030,16031,16032,16033,16034,16035,16036,16037,16038,16039,16040,16041,16042,16043,16044,16045,16046,16047,16048,16049,16050,16051,16052,16053,16054,16055,16056,16057,16058,16059,16060,16061,16062,16064,16065,16066,16067,16068,16069,16070,16071,16072,16073,16074,16075,16076,16077,16078,16079,16080,16081,16082,16083,16084,16085,16086,16087,16088,16089,16090,16091,16092,16093,16094,16096,16097,16098,16099,16100,16101,16102,16103,16104,16105,16106,16107,16108,16109,16110,16112,16113,16114,16115,16116,16117,16118,16119,16120,16121,16122,16124,16128,16129,16130,16131,16132,16133,16134,16135,16136,16137,16138,16139,16140,16141,16142,16143,16144,16145,16146,16147,16148,16149,16150,16151,16152,16153,16154,16155,16156,16157,16158,16159,16160,16161,16162,16163,16164,16165,16166,16167,16168,16169,16170,16171,16172,16173,16174,16175,16176,16177,16178,16179,16180,16181,16182,16183,16184,16185,16186,16187,16188,16189,16190,16192,16193,16194,16195,16196,16197,16198,16199,16200,16201,16202,16203,16204,16205,16206,16207,16208,16209,16210,16211,16212,16213,16214,16215,16216,16217,16218,16219,16220,16221,16222,16224,16225,16226,16227,16228,16229,16230,16231,16232,16233,16234,16235,16236,16237,16238,16240,16241,16242,16243,16244,16245,16246,16247,16248,16249,16250,16252,16256,16257,16258,16259,16260,16261,16262,16263,16264,16265,16266,16267,16268,16269,16270,16271,16272,16273,16274,16275,16276,16277,16278,16279,16280,16281,16282,16283,16284,16285,16286,16287,16288,16289,16290,16291,16292,16293,16294,16295,16296,16297,16298,16299,16300,16301,16302,16303,16304,16305,16306,16307,16308,16309,16310,16311,16312,16313,16314,16315,16316,16317,16318,16319,16320,16321,16322,16323,16324,16325,16326,16327,16328,16329,16330,16331,16332,16333,16334,16335,16336,16337,16338,16339,16340,16341,16342,16343,16344,16345,16346,16347,16348,16349,16350,16351,16352,16353,16354,16355,16356,16357,16358,16359,16360,16361,16362,16363,16364,16365,16366,16367,16368,16369,16370,16371,16372,16373,16374,16375,16376,16377,16378,16379,16380,16381,16382])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 133184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 133184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 133184
 theorem rows_verified : PairCheck.shiftedRows 133184 = rows := firstRows _ _ good
@@ -8830,7 +8382,7 @@ end K0057
 namespace K0058
 def exceptional := partners (packedPairs [2183,2187,2833,3345,4359,4363,4374,4378,4753,4770,5265,5282,6673,6690,7185,7202])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 395328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 395328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 395328
 theorem rows_verified : PairCheck.shiftedRows 395328 = rows := firstRows _ _ good
@@ -8839,7 +8391,7 @@ end K0058
 namespace K0059
 def exceptional := partners (packedPairs [4366,4495,4510,5666,5795,6415,6430,6445,6559,7715,7730,7859,10019,10034,10163,12083,12559,12574,12589,12604,12622,12703,12733,12751,12766,13859,13874,13922,14003,14051,14623,14653,14671,14686,14701,14815,15923,15971,15986,16115])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 559168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 559168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 559168
 theorem rows_verified : PairCheck.shiftedRows 559168 = rows := firstRows _ _ good
@@ -8848,7 +8400,7 @@ end K0059
 namespace K0060
 def exceptional := partners (packedPairs [2189,2447,4363,4366,4378,4380,4510,4894,5282,5666,5779,6287,6317,6430,6575,7202,7715,7718,7730,8717,8975,9005,9506,11281,11332,11539,11569,11590,12574,12604,12703,12733,12766,12815,12845,12890,13103,13346,15379,15409,15430,15460,15667,15718,15971])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 165952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 165952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 165952
 theorem rows_verified : PairCheck.shiftedRows 165952 = rows := firstRows _ _ good
@@ -8857,7 +8409,7 @@ end K0060
 namespace K0061
 def exceptional := partners (packedPairs [4366,5666])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 690240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 690240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 690240
 theorem rows_verified : PairCheck.shiftedRows 690240 = rows := firstRows _ _ good
@@ -8866,7 +8418,7 @@ end K0061
 namespace K0062
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 428096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 428096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 428096
 theorem rows_verified : PairCheck.shiftedRows 428096 = rows := firstRows _ _ good
@@ -8875,7 +8427,7 @@ end K0062
 namespace K0063
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 952384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 952384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 952384
 theorem rows_verified : PairCheck.shiftedRows 952384 = rows := firstRows _ _ good
@@ -8884,7 +8436,7 @@ end K0063
 namespace K0064
 def exceptional := partners (packedPairs [2833,3345,3861,3865,4374,4378,4753,4770,4894,5265,5282,5406,5781,5785,5798,5802,11089,11601,12117,12121,12630,12634,13009,13026,13150,13521,13538,13662,14037,14041,14054,14058])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 100416 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 100416 exceptional := goodCertificate.checked
 abbrev rows := fastRows 100416
 theorem rows_verified : PairCheck.shiftedRows 100416 = rows := firstRows _ _ good
@@ -8893,7 +8445,7 @@ end K0064
 namespace K0065
 def exceptional := partners (packedPairs [4365,4380,12597,12601,12621,12636,13117,13629])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 624704 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 624704 exceptional := goodCertificate.checked
 abbrev rows := fastRows 624704
 theorem rows_verified : PairCheck.shiftedRows 624704 = rows := firstRows _ _ good
@@ -8902,7 +8454,7 @@ end K0065
 namespace K0066
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1673280 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1673280 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1673280
 theorem rows_verified : PairCheck.shiftedRows 1673280 = rows := firstRows _ _ good
@@ -8911,7 +8463,7 @@ end K0066
 namespace K0067
 def exceptional := partners (packedPairs [3345,3861,4378,4894,5265,5282,5781,5798,11601,12117,12634,13150,13521,13538,14037,14054])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 231488 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 231488 exceptional := goodCertificate.checked
 abbrev rows := fastRows 231488
 theorem rows_verified : PairCheck.shiftedRows 231488 = rows := firstRows _ _ good
@@ -8920,7 +8472,7 @@ end K0067
 namespace K0068
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 755776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 755776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 755776
 theorem rows_verified : PairCheck.shiftedRows 755776 = rows := firstRows _ _ good
@@ -8929,7 +8481,7 @@ end K0068
 namespace K0069
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1804352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1804352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1804352
 theorem rows_verified : PairCheck.shiftedRows 1804352 = rows := firstRows _ _ good
@@ -8938,7 +8490,7 @@ end K0069
 namespace K0070
 def exceptional := partners (packedPairs [7699,7715])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 493632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 493632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 493632
 theorem rows_verified : PairCheck.shiftedRows 493632 = rows := firstRows _ _ good
@@ -8947,7 +8499,7 @@ end K0070
 namespace K0071
 def exceptional := partners (packedPairs [10045])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1017920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1017920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1017920
 theorem rows_verified : PairCheck.shiftedRows 1017920 = rows := firstRows _ _ good
@@ -8956,7 +8508,7 @@ end K0071
 namespace K0072
 def exceptional := partners (packedPairs [11967,14143])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2066496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2066496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2066496
 theorem rows_verified : PairCheck.shiftedRows 2066496 = rows := firstRows _ _ good
@@ -8965,7 +8517,7 @@ end K0072
 namespace K0073
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1382464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1382464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1382464
 theorem rows_verified : PairCheck.shiftedRows 1382464 = rows := firstRows _ _ good
@@ -8974,7 +8526,7 @@ end K0073
 namespace K0074
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 202816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 202816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 202816
 theorem rows_verified : PairCheck.shiftedRows 202816 = rows := firstRows _ _ good
@@ -8983,7 +8535,7 @@ end K0074
 namespace K0075
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1251392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1251392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1251392
 theorem rows_verified : PairCheck.shiftedRows 1251392 = rows := firstRows _ _ good
@@ -8992,7 +8544,7 @@ end K0075
 namespace K0076
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 464960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 464960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 464960
 theorem rows_verified : PairCheck.shiftedRows 464960 = rows := firstRows _ _ good
@@ -9001,7 +8553,7 @@ end K0076
 namespace K0077
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1513536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1513536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1513536
 theorem rows_verified : PairCheck.shiftedRows 1513536 = rows := firstRows _ _ good
@@ -9010,7 +8562,7 @@ end K0077
 namespace K0078
 def exceptional := partners (packedPairs [4363,4365,4366,4378,4380,4495,4510,4619,4621,4622,4634,4636,4751,4766,4879,4894,5542,5798,6415,6430,6559,6671,6686,6815,7462,7718,9506,9508,9762,9764,10019,10021,10022,10034,10036,10163,10165,12083,12085,12559,12574,12622,12703,12751,12766,12815,12830,12878,12959,13007,13022,13606,13862,14623,14671,14686,14815,14879,14927,14942,15071])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 563264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 563264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 563264
 theorem rows_verified : PairCheck.shiftedRows 563264 = rows := firstRows _ _ good
@@ -9019,7 +8571,7 @@ end K0078
 namespace K0079
 def exceptional := partners (packedPairs [4363,4365,4378,4380,4619,4621,4634,4636,4879,4894,5023,6943,10022,13135,13150])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1611840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1611840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1611840
 theorem rows_verified : PairCheck.shiftedRows 1611840 = rows := firstRows _ _ good
@@ -9028,7 +8580,7 @@ end K0079
 namespace K0080
 def exceptional := partners (packedPairs [4106,4108,4114,4116,4366,4374,4378,4380,4510,4622,4630,4634,4636,4766,4879,4887,4891,4893,4894,5267,5269,5542,5798,7202,7204,7462,7718,9513,9769,10022,11046,11558,11814,12574,12830,14355,14357,14410,14412,14630,14886])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 301120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 301120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 301120
 theorem rows_verified : PairCheck.shiftedRows 301120 = rows := firstRows _ _ good
@@ -9037,7 +8589,7 @@ end K0080
 namespace K0081
 def exceptional := partners (packedPairs [4366,4622,4879,4887,4891,4893,5919,9402,9404,10383,11081,11089,12121,13143])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1349696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1349696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1349696
 theorem rows_verified : PairCheck.shiftedRows 1349696 = rows := firstRows _ _ good
@@ -9046,7 +8598,7 @@ end K0081
 namespace K0082
 def exceptional := partners (packedPairs [4879,4894])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 825408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 825408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 825408
 theorem rows_verified : PairCheck.shiftedRows 825408 = rows := firstRows _ _ good
@@ -9055,7 +8607,7 @@ end K0082
 namespace K0083
 def exceptional := partners (packedPairs [4879,4894,10425,12567,12823,13087,13599,13855])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1873984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1873984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1873984
 theorem rows_verified : PairCheck.shiftedRows 1873984 = rows := firstRows _ _ good
@@ -9064,7 +8616,7 @@ end K0083
 namespace K0084
 def exceptional := partners (packedPairs [2189,2447,3345,4363,4374,4621,4634,4879,4891,5406,6943,7185,7204,7462,8331,8342,9374,9745,9764,9894,10022,10383,10395,10426,10445,10446,10703,10786,10817,10911,11558,11601,11818,11849,12815,13135,13346,13377,13862,13905,15379,15398,15441,15460,15699,15718,15926,15957])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 104512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 104512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 104512
 theorem rows_verified : PairCheck.shiftedRows 104512 = rows := firstRows _ _ good
@@ -9073,7 +8625,7 @@ end K0084
 namespace K0085
 def exceptional := partners (packedPairs [10383,15955])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1153088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1153088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1153088
 theorem rows_verified : PairCheck.shiftedRows 1153088 = rows := firstRows _ _ good
@@ -9082,7 +8634,7 @@ end K0085
 namespace K0086
 def exceptional := partners (packedPairs [4365,4380,4879,4894,5282,5798,7202,7718,9762,12601,12621,12636,12815,12830,13087,13117])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 628800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 628800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 628800
 theorem rows_verified : PairCheck.shiftedRows 628800 = rows := firstRows _ _ good
@@ -9091,7 +8643,7 @@ end K0086
 namespace K0087
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1677376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1677376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1677376
 theorem rows_verified : PairCheck.shiftedRows 1677376 = rows := firstRows _ _ good
@@ -9100,7 +8652,7 @@ end K0087
 namespace K0088
 def exceptional := partners (packedPairs [3601,4374,4636,4893,4894,7202,7718,8361,9359,10383,10391,10425,11423,11857,13087,14143,15974])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 366656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 366656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 366656
 theorem rows_verified : PairCheck.shiftedRows 366656 = rows := firstRows _ _ good
@@ -9109,7 +8661,7 @@ end K0088
 namespace K0089
 def exceptional := partners (packedPairs [4879,10398,11423,14526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1415232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1415232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1415232
 theorem rows_verified : PairCheck.shiftedRows 1415232 = rows := firstRows _ _ good
@@ -9118,7 +8670,7 @@ end K0089
 namespace K0090
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 890944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 890944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 890944
 theorem rows_verified : PairCheck.shiftedRows 890944 = rows := firstRows _ _ good
@@ -9127,7 +8679,7 @@ end K0090
 namespace K0091
 def exceptional := partners (packedPairs [10425])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1939520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1939520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1939520
 theorem rows_verified : PairCheck.shiftedRows 1939520 = rows := firstRows _ _ good
@@ -9136,7 +8688,7 @@ end K0091
 namespace K0092
 def exceptional := partners (packedPairs [3345,3601,7185,10398,15441])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 235584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 235584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 235584
 theorem rows_verified : PairCheck.shiftedRows 235584 = rows := firstRows _ _ good
@@ -9145,7 +8697,7 @@ end K0092
 namespace K0093
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1284160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1284160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1284160
 theorem rows_verified : PairCheck.shiftedRows 1284160 = rows := firstRows _ _ good
@@ -9154,7 +8706,7 @@ end K0093
 namespace K0094
 def exceptional := partners (packedPairs [4879,4894,5542,5798,7462,7718])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 759872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 759872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 759872
 theorem rows_verified : PairCheck.shiftedRows 759872 = rows := firstRows _ _ good
@@ -9163,7 +8715,7 @@ end K0094
 namespace K0095
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1808448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1808448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1808448
 theorem rows_verified : PairCheck.shiftedRows 1808448 = rows := firstRows _ _ good
@@ -9172,7 +8724,7 @@ end K0095
 namespace K0096
 def exceptional := partners (packedPairs [4894,9374,10425])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 497728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 497728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 497728
 theorem rows_verified : PairCheck.shiftedRows 497728 = rows := firstRows _ _ good
@@ -9181,7 +8733,7 @@ end K0096
 namespace K0097
 def exceptional := partners (packedPairs [9374])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1546304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1546304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1546304
 theorem rows_verified : PairCheck.shiftedRows 1546304 = rows := firstRows _ _ good
@@ -9190,7 +8742,7 @@ end K0097
 namespace K0098
 def exceptional := partners (packedPairs [11423,13087,13115,13117])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022016
 theorem rows_verified : PairCheck.shiftedRows 1022016 = rows := firstRows _ _ good
@@ -9199,7 +8751,7 @@ end K0098
 namespace K0099
 def exceptional := partners (packedPairs [10425,11423])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2070592 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2070592 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2070592
 theorem rows_verified : PairCheck.shiftedRows 2070592 = rows := firstRows _ _ good
@@ -9208,7 +8760,7 @@ end K0099
 namespace K0100
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 473152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 473152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 473152
 theorem rows_verified : PairCheck.shiftedRows 473152 = rows := firstRows _ _ good
@@ -9217,7 +8769,7 @@ end K0100
 namespace K0101
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1521728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1521728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1521728
 theorem rows_verified : PairCheck.shiftedRows 1521728 = rows := firstRows _ _ good
@@ -9226,7 +8778,7 @@ end K0101
 namespace K0102
 def exceptional := partners (packedPairs [4365,4380,10439,10443,11089,11601,12621,12636])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 636992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 636992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 636992
 theorem rows_verified : PairCheck.shiftedRows 636992 = rows := firstRows _ _ good
@@ -9235,7 +8787,7 @@ end K0102
 namespace K0103
 def exceptional := partners (packedPairs [2189,3601,4879,4894,5391,5406,10391,10395,10445,10703,10911,11423,11857,12115,13135,13150,13647,13662,13855])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1685568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1685568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1685568
 theorem rows_verified : PairCheck.shiftedRows 1685568 = rows := firstRows _ _ good
@@ -9244,7 +8796,7 @@ end K0103
 namespace K0104
 def exceptional := partners (packedPairs [4879])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 243776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 243776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 243776
 theorem rows_verified : PairCheck.shiftedRows 243776 = rows := firstRows _ _ good
@@ -9253,7 +8805,7 @@ end K0104
 namespace K0105
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1292352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1292352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1292352
 theorem rows_verified : PairCheck.shiftedRows 1292352 = rows := firstRows _ _ good
@@ -9262,7 +8814,7 @@ end K0105
 namespace K0106
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 768064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 768064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 768064
 theorem rows_verified : PairCheck.shiftedRows 768064 = rows := firstRows _ _ good
@@ -9271,7 +8823,7 @@ end K0106
 namespace K0107
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1816640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1816640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1816640
 theorem rows_verified : PairCheck.shiftedRows 1816640 = rows := firstRows _ _ good
@@ -9280,7 +8832,7 @@ end K0107
 namespace K0108
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 505920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 505920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 505920
 theorem rows_verified : PairCheck.shiftedRows 505920 = rows := firstRows _ _ good
@@ -9289,7 +8841,7 @@ end K0108
 namespace K0109
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1554496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1554496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1554496
 theorem rows_verified : PairCheck.shiftedRows 1554496 = rows := firstRows _ _ good
@@ -9298,7 +8850,7 @@ end K0109
 namespace K0110
 def exceptional := partners (packedPairs [10383,10398,13087,13599,13855])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1030208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1030208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1030208
 theorem rows_verified : PairCheck.shiftedRows 1030208 = rows := firstRows _ _ good
@@ -9307,7 +8859,7 @@ end K0110
 namespace K0111
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2078784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2078784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2078784
 theorem rows_verified : PairCheck.shiftedRows 2078784 = rows := firstRows _ _ good
@@ -9316,7 +8868,7 @@ end K0111
 namespace K0112
 def exceptional := partners (packedPairs [8455,8459,8461,8470,8474,8476,8486,8490,8492,8711,8715,8717,8726,8730,8732,8742,8746,8748,8975,8990,9006,9223,9227,9229,9238,9242,9244,9254,9258,9260,9487,9502,9518,9743,9758,9774,10015,10031,10046])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 476224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 476224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 476224
 theorem rows_verified : PairCheck.shiftedRows 476224 = rows := firstRows _ _ good
@@ -9325,7 +8877,7 @@ end K0112
 namespace K0113
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1623104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1623104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1623104
 theorem rows_verified : PairCheck.shiftedRows 1623104 = rows := firstRows _ _ good
@@ -9334,7 +8886,7 @@ end K0113
 namespace K0114
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1688640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1688640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1688640
 theorem rows_verified : PairCheck.shiftedRows 1688640 = rows := firstRows _ _ good
@@ -9343,7 +8895,7 @@ end K0114
 namespace K0115
 def exceptional := partners (packedPairs [6295,7327,8975,8990,9119,11039])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 771136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 771136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 771136
 theorem rows_verified : PairCheck.shiftedRows 771136 = rows := firstRows _ _ good
@@ -9352,7 +8904,7 @@ end K0115
 namespace K0116
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1819712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1819712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1819712
 theorem rows_verified : PairCheck.shiftedRows 1819712 = rows := firstRows _ _ good
@@ -9361,7 +8913,7 @@ end K0116
 namespace K0117
 def exceptional := partners (packedPairs [6166,6170,6172,6182,6186,6188,6295,6299,6301,6311,6315,6317,6559,6575,6815,6831,6927,7327,7343,7439,7695,8990,9006,9502,9518,9758,9774,10046])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 508992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 508992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 508992
 theorem rows_verified : PairCheck.shiftedRows 508992 = rows := firstRows _ _ good
@@ -9370,7 +8922,7 @@ end K0117
 namespace K0118
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1033280 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1033280 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1033280
 theorem rows_verified : PairCheck.shiftedRows 1033280 = rows := firstRows _ _ good
@@ -9379,7 +8931,7 @@ end K0118
 namespace K0119
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2081856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2081856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2081856
 theorem rows_verified : PairCheck.shiftedRows 2081856 = rows := firstRows _ _ good
@@ -9388,7 +8940,7 @@ end K0119
 namespace K0120
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 592960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 592960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 592960
 theorem rows_verified : PairCheck.shiftedRows 592960 = rows := firstRows _ _ good
@@ -9397,7 +8949,7 @@ end K0120
 namespace K0121
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 724032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 724032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 724032
 theorem rows_verified : PairCheck.shiftedRows 724032 = rows := firstRows _ _ good
@@ -9406,7 +8958,7 @@ end K0121
 namespace K0122
 def exceptional := partners (packedPairs [4237,4252,4495,4503,4507,4510,5795,6301,6302,6559,7729,7859,7987,8717,8756,8760,8975,9014,9018,9229,9268,9272,9487,9526,9530,9758,9788,10046,15950])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 461888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 461888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 461888
 theorem rows_verified : PairCheck.shiftedRows 461888 = rows := firstRows _ _ good
@@ -9415,7 +8967,7 @@ end K0122
 namespace K0123
 def exceptional := partners (packedPairs [12703,12734,14495,14526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 986176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 986176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 986176
 theorem rows_verified : PairCheck.shiftedRows 986176 = rows := firstRows _ _ good
@@ -9424,7 +8976,7 @@ end K0123
 namespace K0124
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1215552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1215552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1215552
 theorem rows_verified : PairCheck.shiftedRows 1215552 = rows := firstRows _ _ good
@@ -9433,7 +8985,7 @@ end K0124
 namespace K0125
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1477696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1477696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1477696
 theorem rows_verified : PairCheck.shiftedRows 1477696 = rows := firstRows _ _ good
@@ -9442,7 +8994,7 @@ end K0125
 namespace K0126
 def exceptional := partners (packedPairs [4510])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 953408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 953408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 953408
 theorem rows_verified : PairCheck.shiftedRows 953408 = rows := firstRows _ _ good
@@ -9451,7 +9003,7 @@ end K0126
 namespace K0127
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1150016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1150016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1150016
 theorem rows_verified : PairCheck.shiftedRows 1150016 = rows := firstRows _ _ good
@@ -9460,7 +9012,7 @@ end K0127
 namespace K0128
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 625728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 625728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 625728
 theorem rows_verified : PairCheck.shiftedRows 625728 = rows := firstRows _ _ good
@@ -9469,7 +9021,7 @@ end K0128
 namespace K0129
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1674304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1674304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1674304
 theorem rows_verified : PairCheck.shiftedRows 1674304 = rows := firstRows _ _ good
@@ -9478,7 +9030,7 @@ end K0129
 namespace K0130
 def exceptional := partners (packedPairs [6287,6317,8975,9005,11569,11590,15409,15430])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 232512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 232512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 232512
 theorem rows_verified : PairCheck.shiftedRows 232512 = rows := firstRows _ _ good
@@ -9487,7 +9039,7 @@ end K0130
 namespace K0131
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1281088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1281088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1281088
 theorem rows_verified : PairCheck.shiftedRows 1281088 = rows := firstRows _ _ good
@@ -9496,7 +9048,7 @@ end K0131
 namespace K0132
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 756800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 756800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 756800
 theorem rows_verified : PairCheck.shiftedRows 756800 = rows := firstRows _ _ good
@@ -9505,7 +9057,7 @@ end K0132
 namespace K0133
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1805376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1805376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1805376
 theorem rows_verified : PairCheck.shiftedRows 1805376 = rows := firstRows _ _ good
@@ -9514,7 +9066,7 @@ end K0133
 namespace K0134
 def exceptional := partners (packedPairs [6302,7729,7987,9758,9788,10046])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 494656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 494656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 494656
 theorem rows_verified : PairCheck.shiftedRows 494656 = rows := firstRows _ _ good
@@ -9523,7 +9075,7 @@ end K0134
 namespace K0135
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1543232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1543232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1543232
 theorem rows_verified : PairCheck.shiftedRows 1543232 = rows := firstRows _ _ good
@@ -9532,7 +9084,7 @@ end K0135
 namespace K0136
 def exceptional := partners (packedPairs [6302,7715,11838])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1018944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1018944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1018944
 theorem rows_verified : PairCheck.shiftedRows 1018944 = rows := firstRows _ _ good
@@ -9541,7 +9093,7 @@ end K0136
 namespace K0137
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2067520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2067520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2067520
 theorem rows_verified : PairCheck.shiftedRows 2067520 = rows := firstRows _ _ good
@@ -9550,7 +9102,7 @@ end K0137
 namespace K0138
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1756224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1756224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1756224
 theorem rows_verified : PairCheck.shiftedRows 1756224 = rows := firstRows _ _ good
@@ -9559,7 +9111,7 @@ end K0138
 namespace K0139
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 969792 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 969792 exceptional := goodCertificate.checked
 abbrev rows := fastRows 969792
 theorem rows_verified : PairCheck.shiftedRows 969792 = rows := firstRows _ _ good
@@ -9568,7 +9120,7 @@ end K0139
 namespace K0140
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2018368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2018368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2018368
 theorem rows_verified : PairCheck.shiftedRows 2018368 = rows := firstRows _ _ good
@@ -9577,7 +9129,7 @@ end K0140
 namespace K0141
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1690688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1690688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1690688
 theorem rows_verified : PairCheck.shiftedRows 1690688 = rows := firstRows _ _ good
@@ -9586,7 +9138,7 @@ end K0141
 namespace K0142
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 773184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 773184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 773184
 theorem rows_verified : PairCheck.shiftedRows 773184 = rows := firstRows _ _ good
@@ -9595,7 +9147,7 @@ end K0142
 namespace K0143
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1821760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1821760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1821760
 theorem rows_verified : PairCheck.shiftedRows 1821760 = rows := firstRows _ _ good
@@ -9604,7 +9156,7 @@ end K0143
 namespace K0144
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 511040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 511040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 511040
 theorem rows_verified : PairCheck.shiftedRows 511040 = rows := firstRows _ _ good
@@ -9613,7 +9165,7 @@ end K0144
 namespace K0145
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1559616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1559616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1559616
 theorem rows_verified : PairCheck.shiftedRows 1559616 = rows := firstRows _ _ good
@@ -9622,7 +9174,7 @@ end K0145
 namespace K0146
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1035328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1035328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1035328
 theorem rows_verified : PairCheck.shiftedRows 1035328 = rows := firstRows _ _ good
@@ -9631,7 +9183,7 @@ end K0146
 namespace K0147
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2083904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2083904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2083904
 theorem rows_verified : PairCheck.shiftedRows 2083904 = rows := firstRows _ _ good
@@ -9640,7 +9192,7 @@ end K0147
 namespace K0148
 def exceptional := partners (packedPairs [7715,9891,10556,10573])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 859200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 859200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 859200
 theorem rows_verified : PairCheck.shiftedRows 859200 = rows := firstRows _ _ good
@@ -9649,7 +9201,7 @@ end K0148
 namespace K0149
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1907776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1907776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1907776
 theorem rows_verified : PairCheck.shiftedRows 1907776 = rows := firstRows _ _ good
@@ -9658,7 +9210,7 @@ end K0149
 namespace K0150
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 728128 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 728128 exceptional := goodCertificate.checked
 abbrev rows := fastRows 728128
 theorem rows_verified : PairCheck.shiftedRows 728128 = rows := firstRows _ _ good
@@ -9667,7 +9219,7 @@ end K0150
 namespace K0151
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1776704 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1776704 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1776704
 theorem rows_verified : PairCheck.shiftedRows 1776704 = rows := firstRows _ _ good
@@ -9676,7 +9228,7 @@ end K0151
 namespace K0152
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990272
 theorem rows_verified : PairCheck.shiftedRows 990272 = rows := firstRows _ _ good
@@ -9685,7 +9237,7 @@ end K0152
 namespace K0153
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2038848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2038848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2038848
 theorem rows_verified : PairCheck.shiftedRows 2038848 = rows := firstRows _ _ good
@@ -9694,7 +9246,7 @@ end K0153
 namespace K0154
 def exceptional := partners (packedPairs [4894,13087,13599,13855])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875008
 theorem rows_verified : PairCheck.shiftedRows 1875008 = rows := firstRows _ _ good
@@ -9703,7 +9255,7 @@ end K0154
 namespace K0155
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1678400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1678400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1678400
 theorem rows_verified : PairCheck.shiftedRows 1678400 = rows := firstRows _ _ good
@@ -9712,7 +9264,7 @@ end K0155
 namespace K0156
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416256
 theorem rows_verified : PairCheck.shiftedRows 1416256 = rows := firstRows _ _ good
@@ -9721,7 +9273,7 @@ end K0156
 namespace K0157
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891968
 theorem rows_verified : PairCheck.shiftedRows 891968 = rows := firstRows _ _ good
@@ -9730,7 +9282,7 @@ end K0157
 namespace K0158
 def exceptional := partners (packedPairs [4894])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940544
 theorem rows_verified : PairCheck.shiftedRows 1940544 = rows := firstRows _ _ good
@@ -9739,7 +9291,7 @@ end K0158
 namespace K0159
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285184
 theorem rows_verified : PairCheck.shiftedRows 1285184 = rows := firstRows _ _ good
@@ -9748,7 +9300,7 @@ end K0159
 namespace K0160
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 760896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 760896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 760896
 theorem rows_verified : PairCheck.shiftedRows 760896 = rows := firstRows _ _ good
@@ -9757,7 +9309,7 @@ end K0160
 namespace K0161
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809472
 theorem rows_verified : PairCheck.shiftedRows 1809472 = rows := firstRows _ _ good
@@ -9766,7 +9318,7 @@ end K0161
 namespace K0162
 def exceptional := partners (packedPairs [9502,9758])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498752
 theorem rows_verified : PairCheck.shiftedRows 498752 = rows := firstRows _ _ good
@@ -9775,7 +9327,7 @@ end K0162
 namespace K0163
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547328
 theorem rows_verified : PairCheck.shiftedRows 1547328 = rows := firstRows _ _ good
@@ -9784,7 +9336,7 @@ end K0163
 namespace K0164
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023040
 theorem rows_verified : PairCheck.shiftedRows 1023040 = rows := firstRows _ _ good
@@ -9793,7 +9345,7 @@ end K0164
 namespace K0165
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071616
 theorem rows_verified : PairCheck.shiftedRows 2071616 = rows := firstRows _ _ good
@@ -9802,7 +9354,7 @@ end K0165
 namespace K0166
 def exceptional := partners (packedPairs [4751,4766,6671,6686,6815,9359,9374,11279,11294,11423])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 908352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 908352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 908352
 theorem rows_verified : PairCheck.shiftedRows 908352 = rows := firstRows _ _ good
@@ -9811,7 +9363,7 @@ end K0166
 namespace K0167
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1956928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1956928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1956928
 theorem rows_verified : PairCheck.shiftedRows 1956928 = rows := firstRows _ _ good
@@ -9820,7 +9372,7 @@ end K0167
 namespace K0168
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 777280 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 777280 exceptional := goodCertificate.checked
 abbrev rows := fastRows 777280
 theorem rows_verified : PairCheck.shiftedRows 777280 = rows := firstRows _ _ good
@@ -9829,7 +9381,7 @@ end K0168
 namespace K0169
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1825856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1825856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1825856
 theorem rows_verified : PairCheck.shiftedRows 1825856 = rows := firstRows _ _ good
@@ -9838,7 +9390,7 @@ end K0169
 namespace K0170
 def exceptional := partners (packedPairs [6559,6815])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039424
 theorem rows_verified : PairCheck.shiftedRows 1039424 = rows := firstRows _ _ good
@@ -9847,7 +9399,7 @@ end K0170
 namespace K0171
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088000 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088000 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088000
 theorem rows_verified : PairCheck.shiftedRows 2088000 = rows := firstRows _ _ good
@@ -9856,7 +9408,7 @@ end K0171
 namespace K0172
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 998464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 998464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 998464
 theorem rows_verified : PairCheck.shiftedRows 998464 = rows := firstRows _ _ good
@@ -9865,7 +9417,7 @@ end K0172
 namespace K0173
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2047040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2047040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2047040
 theorem rows_verified : PairCheck.shiftedRows 2047040 = rows := firstRows _ _ good
@@ -9874,7 +9426,7 @@ end K0173
 namespace K0174
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769088
 theorem rows_verified : PairCheck.shiftedRows 769088 = rows := firstRows _ _ good
@@ -9883,7 +9435,7 @@ end K0174
 namespace K0175
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817664 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817664 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817664
 theorem rows_verified : PairCheck.shiftedRows 1817664 = rows := firstRows _ _ good
@@ -9892,7 +9444,7 @@ end K0175
 namespace K0176
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 506944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 506944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 506944
 theorem rows_verified : PairCheck.shiftedRows 506944 = rows := firstRows _ _ good
@@ -9901,7 +9453,7 @@ end K0176
 namespace K0177
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555520
 theorem rows_verified : PairCheck.shiftedRows 1555520 = rows := firstRows _ _ good
@@ -9910,7 +9462,7 @@ end K0177
 namespace K0178
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031232
 theorem rows_verified : PairCheck.shiftedRows 1031232 = rows := firstRows _ _ good
@@ -9919,7 +9471,7 @@ end K0178
 namespace K0179
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079808
 theorem rows_verified : PairCheck.shiftedRows 2079808 = rows := firstRows _ _ good
@@ -9928,7 +9480,7 @@ end K0179
 namespace K0180
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047616
 theorem rows_verified : PairCheck.shiftedRows 1047616 = rows := firstRows _ _ good
@@ -9937,7 +9489,7 @@ end K0180
 namespace K0181
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096192
 theorem rows_verified : PairCheck.shiftedRows 2096192 = rows := firstRows _ _ good
@@ -9946,7 +9498,7 @@ end K0181
 namespace K0182
 def exceptional := partners (packedPairs [5647,10383,10407,10411,10511,10535,10539,10927,11055,11439,11567,12716,13885,13886,13903])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 929984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 929984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 929984
 theorem rows_verified : PairCheck.shiftedRows 929984 = rows := firstRows _ _ good
@@ -9955,7 +9507,7 @@ end K0182
 namespace K0183
 def exceptional := partners (packedPairs [4622,4751,5011,5134,5263,5523,5647,9750,9754,12878,13007,13267,13390,13519,13779])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1618112 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1618112 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1618112
 theorem rows_verified : PairCheck.shiftedRows 1618112 = rows := firstRows _ _ good
@@ -9964,7 +9516,7 @@ end K0183
 namespace K0184
 def exceptional := partners (packedPairs [12815])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 700608 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 700608 exceptional := goodCertificate.checked
 abbrev rows := fastRows 700608
 theorem rows_verified : PairCheck.shiftedRows 700608 = rows := firstRows _ _ good
@@ -9973,7 +9525,7 @@ end K0184
 namespace K0185
 def exceptional := partners (packedPairs [2447,5647])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1749184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1749184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1749184
 theorem rows_verified : PairCheck.shiftedRows 1749184 = rows := firstRows _ _ good
@@ -9982,7 +9534,7 @@ end K0185
 namespace K0186
 def exceptional := partners (packedPairs [10511,13871,13886])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 962752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 962752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 962752
 theorem rows_verified : PairCheck.shiftedRows 962752 = rows := firstRows _ _ good
@@ -9991,7 +9543,7 @@ end K0186
 namespace K0187
 def exceptional := partners (packedPairs [4501,4502,4505,4506,8867,8995,9379,9507,14357,14358,14361,14362,14405,14406,14409,14410])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 110784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 110784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 110784
 theorem rows_verified : PairCheck.shiftedRows 110784 = rows := firstRows _ _ good
@@ -10000,7 +9552,7 @@ end K0187
 namespace K0188
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 635072 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 635072 exceptional := goodCertificate.checked
 abbrev rows := fastRows 635072
 theorem rows_verified : PairCheck.shiftedRows 635072 = rows := firstRows _ _ good
@@ -10009,7 +9561,7 @@ end K0188
 namespace K0189
 def exceptional := partners (packedPairs [12815,13327])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1683648 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1683648 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1683648
 theorem rows_verified : PairCheck.shiftedRows 1683648 = rows := firstRows _ _ good
@@ -10018,7 +9570,7 @@ end K0189
 namespace K0190
 def exceptional := partners (packedPairs [2447,3731,3859,7599,11987,12115])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 241856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 241856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 241856
 theorem rows_verified : PairCheck.shiftedRows 241856 = rows := firstRows _ _ good
@@ -10027,7 +9579,7 @@ end K0190
 namespace K0191
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 766144 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 766144 exceptional := goodCertificate.checked
 abbrev rows := fastRows 766144
 theorem rows_verified : PairCheck.shiftedRows 766144 = rows := firstRows _ _ good
@@ -10036,7 +9588,7 @@ end K0191
 namespace K0192
 def exceptional := partners (packedPairs [2447,10703])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1814720 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1814720 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1814720
 theorem rows_verified : PairCheck.shiftedRows 1814720 = rows := firstRows _ _ good
@@ -10045,7 +9597,7 @@ end K0192
 namespace K0193
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 504000 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 504000 exceptional := goodCertificate.checked
 abbrev rows := fastRows 504000
 theorem rows_verified : PairCheck.shiftedRows 504000 = rows := firstRows _ _ good
@@ -10054,7 +9606,7 @@ end K0193
 namespace K0194
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1028288 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1028288 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1028288
 theorem rows_verified : PairCheck.shiftedRows 1028288 = rows := firstRows _ _ good
@@ -10063,7 +9615,7 @@ end K0194
 namespace K0195
 def exceptional := partners (packedPairs [8591,9743,10397,10398,10407,10411,10525,10526,10535,10539,10655,10671,12829,12830,12839,12843,13341,13342,13351,13355,13855,13871,14783,15935])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076864
 theorem rows_verified : PairCheck.shiftedRows 2076864 = rows := firstRows _ _ good
@@ -10072,7 +9624,7 @@ end K0195
 namespace K0196
 def exceptional := partners (packedPairs [2447,5647,10703,13903])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1765568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1765568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1765568
 theorem rows_verified : PairCheck.shiftedRows 1765568 = rows := firstRows _ _ good
@@ -10081,7 +9633,7 @@ end K0196
 namespace K0197
 def exceptional := partners (packedPairs [9743,10671,13871])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 979136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 979136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 979136
 theorem rows_verified : PairCheck.shiftedRows 979136 = rows := firstRows _ _ good
@@ -10090,7 +9642,7 @@ end K0197
 namespace K0198
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1700032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1700032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1700032
 theorem rows_verified : PairCheck.shiftedRows 1700032 = rows := firstRows _ _ good
@@ -10099,7 +9651,7 @@ end K0198
 namespace K0199
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 782528 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 782528 exceptional := goodCertificate.checked
 abbrev rows := fastRows 782528
 theorem rows_verified : PairCheck.shiftedRows 782528 = rows := firstRows _ _ good
@@ -10108,7 +9660,7 @@ end K0199
 namespace K0200
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1831104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1831104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1831104
 theorem rows_verified : PairCheck.shiftedRows 1831104 = rows := firstRows _ _ good
@@ -10117,7 +9669,7 @@ end K0200
 namespace K0201
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 520384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 520384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 520384
 theorem rows_verified : PairCheck.shiftedRows 520384 = rows := firstRows _ _ good
@@ -10126,7 +9678,7 @@ end K0201
 namespace K0202
 def exceptional := partners (packedPairs [10655])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1044672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1044672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1044672
 theorem rows_verified : PairCheck.shiftedRows 1044672 = rows := firstRows _ _ good
@@ -10135,7 +9687,7 @@ end K0202
 namespace K0203
 def exceptional := partners (packedPairs [10655,10671,13855,13871])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2093248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2093248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2093248
 theorem rows_verified : PairCheck.shiftedRows 2093248 = rows := firstRows _ _ good
@@ -10144,7 +9696,7 @@ end K0203
 namespace K0204
 def exceptional := partners (packedPairs [3859,4766,5907,5925])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1840320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1840320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1840320
 theorem rows_verified : PairCheck.shiftedRows 1840320 = rows := firstRows _ _ good
@@ -10153,7 +9705,7 @@ end K0204
 namespace K0205
 def exceptional := partners (packedPairs [2447,4751,6287,9743,10511,11279,12815])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 922816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 922816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 922816
 theorem rows_verified : PairCheck.shiftedRows 922816 = rows := firstRows _ _ good
@@ -10162,7 +9714,7 @@ end K0205
 namespace K0206
 def exceptional := partners (packedPairs [4751,10165,10567,11599])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1643712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1643712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1643712
 theorem rows_verified : PairCheck.shiftedRows 1643712 = rows := firstRows _ _ good
@@ -10171,7 +9723,7 @@ end K0206
 namespace K0207
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1905856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1905856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1905856
 theorem rows_verified : PairCheck.shiftedRows 1905856 = rows := firstRows _ _ good
@@ -10180,7 +9732,7 @@ end K0207
 namespace K0208
 def exceptional := partners (packedPairs [2187,2189,2190,2315,2317,2318,2447,3601,3602,3731,3859,4235,4237,4238,4252,4619,4621,4622,4636,4751,4765,4766,5393,5394,5409,5412,5523,5541,5907,5925,6287,6301,6302,6315,6318,6559,6575,6815,6831,7185,7186,7201,7204,7443,7461,7473,7699,7717,7729,7987,7989,8459,8461,8462,8476,8490,8504,8715,8717,8718,8732,8746,8760,8975,8989,8990,9003,9006,9018,9020,9361,9362,9377,9380,9410,9412,9619,9637,9649,9670,9875,9893,9905,9926,10163,10165,10511,10525,10526,10539,10542,10554,10556,10571,10573,10655,10671,10686,10703,11039,11055,11070,11087,11281,11282,11297,11300,11330,11332,11411,11429,11441,11462,11474,11795,11813,11825,11846,11858,11955,11957,11987,11990,12815,12829,12830,12843,12846,12858,12860,12875,12877,12889,12892,12959,12975,12990,13007,13021,13087,13103,13118,13135,13149,13329,13330,13345,13348,13378,13380,13459,13477,13489,13510,13522,13540,13587,13605,13617,13638,13650,13668,13747,13749,13779,13782,13797,13798,15379,15397,15409,15430,15442,15460,15539,15541,15571,15574,15589,15590,15667,15669,15699,15702,15717,15718,15923,15925,15955,15958,15973,15974])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 201920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 201920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 201920
 theorem rows_verified : PairCheck.shiftedRows 201920 = rows := firstRows _ _ good
@@ -10189,7 +9741,7 @@ end K0208
 namespace K0209
 def exceptional := partners (packedPairs [4751])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 726208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 726208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 726208
 theorem rows_verified : PairCheck.shiftedRows 726208 = rows := firstRows _ _ good
@@ -10198,7 +9750,7 @@ end K0209
 namespace K0210
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1774784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1774784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1774784
 theorem rows_verified : PairCheck.shiftedRows 1774784 = rows := firstRows _ _ good
@@ -10207,7 +9759,7 @@ end K0210
 namespace K0211
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 464064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 464064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 464064
 theorem rows_verified : PairCheck.shiftedRows 464064 = rows := firstRows _ _ good
@@ -10216,7 +9768,7 @@ end K0211
 namespace K0212
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 988352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 988352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 988352
 theorem rows_verified : PairCheck.shiftedRows 988352 = rows := firstRows _ _ good
@@ -10225,7 +9777,7 @@ end K0212
 namespace K0213
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2036928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2036928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2036928
 theorem rows_verified : PairCheck.shiftedRows 2036928 = rows := firstRows _ _ good
@@ -10234,7 +9786,7 @@ end K0213
 namespace K0214
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1610944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1610944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1610944
 theorem rows_verified : PairCheck.shiftedRows 1610944 = rows := firstRows _ _ good
@@ -10243,7 +9795,7 @@ end K0214
 namespace K0215
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1873088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1873088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1873088
 theorem rows_verified : PairCheck.shiftedRows 1873088 = rows := firstRows _ _ good
@@ -10252,7 +9804,7 @@ end K0215
 namespace K0216
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 693440 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 693440 exceptional := goodCertificate.checked
 abbrev rows := fastRows 693440
 theorem rows_verified : PairCheck.shiftedRows 693440 = rows := firstRows _ _ good
@@ -10261,7 +9813,7 @@ end K0216
 namespace K0217
 def exceptional := partners (packedPairs [10511,12815])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 955584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 955584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 955584
 theorem rows_verified : PairCheck.shiftedRows 955584 = rows := firstRows _ _ good
@@ -10270,7 +9822,7 @@ end K0217
 namespace K0218
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1676480 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1676480 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1676480
 theorem rows_verified : PairCheck.shiftedRows 1676480 = rows := firstRows _ _ good
@@ -10279,7 +9831,7 @@ end K0218
 namespace K0219
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 890048 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 890048 exceptional := goodCertificate.checked
 abbrev rows := fastRows 890048
 theorem rows_verified : PairCheck.shiftedRows 890048 = rows := firstRows _ _ good
@@ -10288,7 +9840,7 @@ end K0219
 namespace K0220
 def exceptional := partners (packedPairs [12815,12959])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1938624 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1938624 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1938624
 theorem rows_verified : PairCheck.shiftedRows 1938624 = rows := firstRows _ _ good
@@ -10297,7 +9849,7 @@ end K0220
 namespace K0221
 def exceptional := partners (packedPairs [2447,3602,3731,4636,4751,4765,5394,5412,5523,5541,6287,8975,10511,10525,10539,11795,11813,11858,11987,12815,12829,12843,12892,13021,13587,13605,13650,13668,13779,13797,15379,15397,15409,15430,15442,15460])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 234688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 234688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 234688
 theorem rows_verified : PairCheck.shiftedRows 234688 = rows := firstRows _ _ good
@@ -10306,7 +9858,7 @@ end K0221
 namespace K0222
 def exceptional := partners (packedPairs [12815,12987])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 758976 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 758976 exceptional := goodCertificate.checked
 abbrev rows := fastRows 758976
 theorem rows_verified : PairCheck.shiftedRows 758976 = rows := firstRows _ _ good
@@ -10315,7 +9867,7 @@ end K0222
 namespace K0223
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1807552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1807552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1807552
 theorem rows_verified : PairCheck.shiftedRows 1807552 = rows := firstRows _ _ good
@@ -10324,7 +9876,7 @@ end K0223
 namespace K0224
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 496832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 496832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 496832
 theorem rows_verified : PairCheck.shiftedRows 496832 = rows := firstRows _ _ good
@@ -10333,7 +9885,7 @@ end K0224
 namespace K0225
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1021120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1021120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1021120
 theorem rows_verified : PairCheck.shiftedRows 1021120 = rows := firstRows _ _ good
@@ -10342,7 +9894,7 @@ end K0225
 namespace K0226
 def exceptional := partners (packedPairs [10525,10539,12829,12843])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2069696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2069696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2069696
 theorem rows_verified : PairCheck.shiftedRows 2069696 = rows := firstRows _ _ good
@@ -10351,7 +9903,7 @@ end K0226
 namespace K0227
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1791168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1791168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1791168
 theorem rows_verified : PairCheck.shiftedRows 1791168 = rows := firstRows _ _ good
@@ -10360,7 +9912,7 @@ end K0227
 namespace K0228
 def exceptional := partners (packedPairs [11567])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1004736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1004736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1004736
 theorem rows_verified : PairCheck.shiftedRows 1004736 = rows := firstRows _ _ good
@@ -10369,7 +9921,7 @@ end K0228
 namespace K0229
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2053312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2053312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2053312
 theorem rows_verified : PairCheck.shiftedRows 2053312 = rows := firstRows _ _ good
@@ -10378,7 +9930,7 @@ end K0229
 namespace K0230
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1889472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1889472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1889472
 theorem rows_verified : PairCheck.shiftedRows 1889472 = rows := firstRows _ _ good
@@ -10387,7 +9939,7 @@ end K0230
 namespace K0231
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 971968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 971968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 971968
 theorem rows_verified : PairCheck.shiftedRows 971968 = rows := firstRows _ _ good
@@ -10396,7 +9948,7 @@ end K0231
 namespace K0232
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1692864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1692864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1692864
 theorem rows_verified : PairCheck.shiftedRows 1692864 = rows := firstRows _ _ good
@@ -10405,7 +9957,7 @@ end K0232
 namespace K0233
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 906432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 906432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 906432
 theorem rows_verified : PairCheck.shiftedRows 906432 = rows := firstRows _ _ good
@@ -10414,7 +9966,7 @@ end K0233
 namespace K0234
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1955008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1955008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1955008
 theorem rows_verified : PairCheck.shiftedRows 1955008 = rows := firstRows _ _ good
@@ -10423,7 +9975,7 @@ end K0234
 namespace K0235
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 775360 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 775360 exceptional := goodCertificate.checked
 abbrev rows := fastRows 775360
 theorem rows_verified : PairCheck.shiftedRows 775360 = rows := firstRows _ _ good
@@ -10432,7 +9984,7 @@ end K0235
 namespace K0236
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1823936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1823936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1823936
 theorem rows_verified : PairCheck.shiftedRows 1823936 = rows := firstRows _ _ good
@@ -10441,7 +9993,7 @@ end K0236
 namespace K0237
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 513216 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 513216 exceptional := goodCertificate.checked
 abbrev rows := fastRows 513216
 theorem rows_verified : PairCheck.shiftedRows 513216 = rows := firstRows _ _ good
@@ -10450,7 +10002,7 @@ end K0237
 namespace K0238
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1037504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1037504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1037504
 theorem rows_verified : PairCheck.shiftedRows 1037504 = rows := firstRows _ _ good
@@ -10459,7 +10011,7 @@ end K0238
 namespace K0239
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2086080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2086080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2086080
 theorem rows_verified : PairCheck.shiftedRows 2086080 = rows := firstRows _ _ good
@@ -10468,7 +10020,7 @@ end K0239
 namespace K0240
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 931008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 931008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 931008
 theorem rows_verified : PairCheck.shiftedRows 931008 = rows := firstRows _ _ good
@@ -10477,7 +10029,7 @@ end K0240
 namespace K0241
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 734400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 734400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 734400
 theorem rows_verified : PairCheck.shiftedRows 734400 = rows := firstRows _ _ good
@@ -10486,7 +10038,7 @@ end K0241
 namespace K0242
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 472256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 472256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 472256
 theorem rows_verified : PairCheck.shiftedRows 472256 = rows := firstRows _ _ good
@@ -10495,7 +10047,7 @@ end K0242
 namespace K0243
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1520832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1520832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1520832
 theorem rows_verified : PairCheck.shiftedRows 1520832 = rows := firstRows _ _ good
@@ -10504,7 +10056,7 @@ end K0243
 namespace K0244
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 996544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 996544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 996544
 theorem rows_verified : PairCheck.shiftedRows 996544 = rows := firstRows _ _ good
@@ -10513,7 +10065,7 @@ end K0244
 namespace K0245
 def exceptional := partners (packedPairs [10511])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2045120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2045120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2045120
 theorem rows_verified : PairCheck.shiftedRows 2045120 = rows := firstRows _ _ good
@@ -10522,7 +10074,7 @@ end K0245
 namespace K0246
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1488064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1488064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1488064
 theorem rows_verified : PairCheck.shiftedRows 1488064 = rows := firstRows _ _ good
@@ -10531,7 +10083,7 @@ end K0246
 namespace K0247
 def exceptional := partners (packedPairs [12815,13327])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 963776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 963776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 963776
 theorem rows_verified : PairCheck.shiftedRows 963776 = rows := firstRows _ _ good
@@ -10540,7 +10092,7 @@ end K0247
 namespace K0248
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2012352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2012352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2012352
 theorem rows_verified : PairCheck.shiftedRows 2012352 = rows := firstRows _ _ good
@@ -10549,7 +10101,7 @@ end K0248
 namespace K0249
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1684672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1684672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1684672
 theorem rows_verified : PairCheck.shiftedRows 1684672 = rows := firstRows _ _ good
@@ -10558,7 +10110,7 @@ end K0249
 namespace K0250
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1291456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1291456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1291456
 theorem rows_verified : PairCheck.shiftedRows 1291456 = rows := firstRows _ _ good
@@ -10567,7 +10119,7 @@ end K0250
 namespace K0251
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 767168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 767168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 767168
 theorem rows_verified : PairCheck.shiftedRows 767168 = rows := firstRows _ _ good
@@ -10576,7 +10128,7 @@ end K0251
 namespace K0252
 def exceptional := partners (packedPairs [10525])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1815744 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1815744 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1815744
 theorem rows_verified : PairCheck.shiftedRows 1815744 = rows := firstRows _ _ good
@@ -10585,7 +10137,7 @@ end K0252
 namespace K0253
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 505024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 505024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 505024
 theorem rows_verified : PairCheck.shiftedRows 505024 = rows := firstRows _ _ good
@@ -10594,7 +10146,7 @@ end K0253
 namespace K0254
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1553600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1553600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1553600
 theorem rows_verified : PairCheck.shiftedRows 1553600 = rows := firstRows _ _ good
@@ -10603,7 +10155,7 @@ end K0254
 namespace K0255
 def exceptional := partners (packedPairs [10511,10526,10655])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1029312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1029312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1029312
 theorem rows_verified : PairCheck.shiftedRows 1029312 = rows := firstRows _ _ good
@@ -10612,7 +10164,7 @@ end K0255
 namespace K0256
 def exceptional := partners (packedPairs [10511,10526,10655])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2077888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2077888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2077888
 theorem rows_verified : PairCheck.shiftedRows 2077888 = rows := firstRows _ _ good
@@ -10621,7 +10173,7 @@ end K0256
 namespace K0257
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2061504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2061504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2061504
 theorem rows_verified : PairCheck.shiftedRows 2061504 = rows := firstRows _ _ good
@@ -10630,7 +10182,7 @@ end K0257
 namespace K0258
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2028736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2028736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2028736
 theorem rows_verified : PairCheck.shiftedRows 2028736 = rows := firstRows _ _ good
@@ -10639,7 +10191,7 @@ end K0258
 namespace K0259
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1832128 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1832128 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1832128
 theorem rows_verified : PairCheck.shiftedRows 1832128 = rows := firstRows _ _ good
@@ -10648,7 +10200,7 @@ end K0259
 namespace K0260
 def exceptional := partners (packedPairs [6287])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 521408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 521408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 521408
 theorem rows_verified : PairCheck.shiftedRows 521408 = rows := firstRows _ _ good
@@ -10657,7 +10209,7 @@ end K0260
 namespace K0261
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1569984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1569984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1569984
 theorem rows_verified : PairCheck.shiftedRows 1569984 = rows := firstRows _ _ good
@@ -10666,7 +10218,7 @@ end K0261
 namespace K0262
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1045696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1045696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1045696
 theorem rows_verified : PairCheck.shiftedRows 1045696 = rows := firstRows _ _ good
@@ -10675,7 +10227,7 @@ end K0262
 namespace K0263
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094272
 theorem rows_verified : PairCheck.shiftedRows 2094272 = rows := firstRows _ _ good
@@ -10684,7 +10236,7 @@ end K0263
 namespace K0264
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 953536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 953536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 953536
 theorem rows_verified : PairCheck.shiftedRows 953536 = rows := firstRows _ _ good
@@ -10693,7 +10245,7 @@ end K0264
 namespace K0265
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 625856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 625856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 625856
 theorem rows_verified : PairCheck.shiftedRows 625856 = rows := firstRows _ _ good
@@ -10702,7 +10254,7 @@ end K0265
 namespace K0266
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1674432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1674432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1674432
 theorem rows_verified : PairCheck.shiftedRows 1674432 = rows := firstRows _ _ good
@@ -10711,7 +10263,7 @@ end K0266
 namespace K0267
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 232640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 232640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 232640
 theorem rows_verified : PairCheck.shiftedRows 232640 = rows := firstRows _ _ good
@@ -10720,7 +10272,7 @@ end K0267
 namespace K0268
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 756928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 756928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 756928
 theorem rows_verified : PairCheck.shiftedRows 756928 = rows := firstRows _ _ good
@@ -10729,7 +10281,7 @@ end K0268
 namespace K0269
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1805504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1805504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1805504
 theorem rows_verified : PairCheck.shiftedRows 1805504 = rows := firstRows _ _ good
@@ -10738,7 +10290,7 @@ end K0269
 namespace K0270
 def exceptional := partners (packedPairs [6559,6575])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 494784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 494784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 494784
 theorem rows_verified : PairCheck.shiftedRows 494784 = rows := firstRows _ _ good
@@ -10747,7 +10299,7 @@ end K0270
 namespace K0271
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1019072 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1019072 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1019072
 theorem rows_verified : PairCheck.shiftedRows 1019072 = rows := firstRows _ _ good
@@ -10756,7 +10308,7 @@ end K0271
 namespace K0272
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2067648 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2067648 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2067648
 theorem rows_verified : PairCheck.shiftedRows 2067648 = rows := firstRows _ _ good
@@ -10765,7 +10317,7 @@ end K0272
 namespace K0273
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2018496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2018496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2018496
 theorem rows_verified : PairCheck.shiftedRows 2018496 = rows := firstRows _ _ good
@@ -10774,7 +10326,7 @@ end K0273
 namespace K0274
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1690816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1690816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1690816
 theorem rows_verified : PairCheck.shiftedRows 1690816 = rows := firstRows _ _ good
@@ -10783,7 +10335,7 @@ end K0274
 namespace K0275
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 773312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 773312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 773312
 theorem rows_verified : PairCheck.shiftedRows 773312 = rows := firstRows _ _ good
@@ -10792,7 +10344,7 @@ end K0275
 namespace K0276
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1821888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1821888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1821888
 theorem rows_verified : PairCheck.shiftedRows 1821888 = rows := firstRows _ _ good
@@ -10801,7 +10353,7 @@ end K0276
 namespace K0277
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 511168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 511168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 511168
 theorem rows_verified : PairCheck.shiftedRows 511168 = rows := firstRows _ _ good
@@ -10810,7 +10362,7 @@ end K0277
 namespace K0278
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1035456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1035456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1035456
 theorem rows_verified : PairCheck.shiftedRows 1035456 = rows := firstRows _ _ good
@@ -10819,7 +10371,7 @@ end K0278
 namespace K0279
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2084032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2084032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2084032
 theorem rows_verified : PairCheck.shiftedRows 2084032 = rows := firstRows _ _ good
@@ -10828,7 +10380,7 @@ end K0279
 namespace K0280
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 957632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 957632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 957632
 theorem rows_verified : PairCheck.shiftedRows 957632 = rows := firstRows _ _ good
@@ -10837,7 +10389,7 @@ end K0280
 namespace K0281
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2006208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2006208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2006208
 theorem rows_verified : PairCheck.shiftedRows 2006208 = rows := firstRows _ _ good
@@ -10846,7 +10398,7 @@ end K0281
 namespace K0282
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 629952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 629952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 629952
 theorem rows_verified : PairCheck.shiftedRows 629952 = rows := firstRows _ _ good
@@ -10855,7 +10407,7 @@ end K0282
 namespace K0283
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 367808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 367808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 367808
 theorem rows_verified : PairCheck.shiftedRows 367808 = rows := firstRows _ _ good
@@ -10864,7 +10416,7 @@ end K0283
 namespace K0284
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416384
 theorem rows_verified : PairCheck.shiftedRows 1416384 = rows := firstRows _ _ good
@@ -10873,7 +10425,7 @@ end K0284
 namespace K0285
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892096
 theorem rows_verified : PairCheck.shiftedRows 892096 = rows := firstRows _ _ good
@@ -10882,7 +10434,7 @@ end K0285
 namespace K0286
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940672
 theorem rows_verified : PairCheck.shiftedRows 1940672 = rows := firstRows _ _ good
@@ -10891,7 +10443,7 @@ end K0286
 namespace K0287
 def exceptional := partners (packedPairs [2447,12815,15379,15460])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 236736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 236736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 236736
 theorem rows_verified : PairCheck.shiftedRows 236736 = rows := firstRows _ _ good
@@ -10900,7 +10452,7 @@ end K0287
 namespace K0288
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285312
 theorem rows_verified : PairCheck.shiftedRows 1285312 = rows := firstRows _ _ good
@@ -10909,7 +10461,7 @@ end K0288
 namespace K0289
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761024
 theorem rows_verified : PairCheck.shiftedRows 761024 = rows := firstRows _ _ good
@@ -10918,7 +10470,7 @@ end K0289
 namespace K0290
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809600
 theorem rows_verified : PairCheck.shiftedRows 1809600 = rows := firstRows _ _ good
@@ -10927,7 +10479,7 @@ end K0290
 namespace K0291
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498880
 theorem rows_verified : PairCheck.shiftedRows 498880 = rows := firstRows _ _ good
@@ -10936,7 +10488,7 @@ end K0291
 namespace K0292
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547456
 theorem rows_verified : PairCheck.shiftedRows 1547456 = rows := firstRows _ _ good
@@ -10945,7 +10497,7 @@ end K0292
 namespace K0293
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023168
 theorem rows_verified : PairCheck.shiftedRows 1023168 = rows := firstRows _ _ good
@@ -10954,7 +10506,7 @@ end K0293
 namespace K0294
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071744 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071744 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071744
 theorem rows_verified : PairCheck.shiftedRows 2071744 = rows := firstRows _ _ good
@@ -10963,7 +10515,7 @@ end K0294
 namespace K0295
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957056
 theorem rows_verified : PairCheck.shiftedRows 1957056 = rows := firstRows _ _ good
@@ -10972,7 +10524,7 @@ end K0295
 namespace K0296
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1825984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1825984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1825984
 theorem rows_verified : PairCheck.shiftedRows 1825984 = rows := firstRows _ _ good
@@ -10981,7 +10533,7 @@ end K0296
 namespace K0297
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 515264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 515264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 515264
 theorem rows_verified : PairCheck.shiftedRows 515264 = rows := firstRows _ _ good
@@ -10990,7 +10542,7 @@ end K0297
 namespace K0298
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1563840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1563840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1563840
 theorem rows_verified : PairCheck.shiftedRows 1563840 = rows := firstRows _ _ good
@@ -10999,7 +10551,7 @@ end K0298
 namespace K0299
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039552
 theorem rows_verified : PairCheck.shiftedRows 1039552 = rows := firstRows _ _ good
@@ -11008,7 +10560,7 @@ end K0299
 namespace K0300
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088128 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088128 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088128
 theorem rows_verified : PairCheck.shiftedRows 2088128 = rows := firstRows _ _ good
@@ -11017,7 +10569,7 @@ end K0300
 namespace K0301
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507072 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507072 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507072
 theorem rows_verified : PairCheck.shiftedRows 507072 = rows := firstRows _ _ good
@@ -11026,7 +10578,7 @@ end K0301
 namespace K0302
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555648 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555648 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555648
 theorem rows_verified : PairCheck.shiftedRows 1555648 = rows := firstRows _ _ good
@@ -11035,7 +10587,7 @@ end K0302
 namespace K0303
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031360 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031360 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031360
 theorem rows_verified : PairCheck.shiftedRows 1031360 = rows := firstRows _ _ good
@@ -11044,7 +10596,7 @@ end K0303
 namespace K0304
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079936
 theorem rows_verified : PairCheck.shiftedRows 2079936 = rows := firstRows _ _ good
@@ -11053,7 +10605,7 @@ end K0304
 namespace K0305
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047744 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047744 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047744
 theorem rows_verified : PairCheck.shiftedRows 1047744 = rows := firstRows _ _ good
@@ -11062,7 +10614,7 @@ end K0305
 namespace K0306
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096320
 theorem rows_verified : PairCheck.shiftedRows 2096320 = rows := firstRows _ _ good
@@ -11071,7 +10623,7 @@ end K0306
 namespace K0307
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1977792 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1977792 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1977792
 theorem rows_verified : PairCheck.shiftedRows 1977792 = rows := firstRows _ _ good
@@ -11080,7 +10632,7 @@ end K0307
 namespace K0308
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1748416 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1748416 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1748416
 theorem rows_verified : PairCheck.shiftedRows 1748416 = rows := firstRows _ _ good
@@ -11089,7 +10641,7 @@ end K0308
 namespace K0309
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 961984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 961984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 961984
 theorem rows_verified : PairCheck.shiftedRows 961984 = rows := firstRows _ _ good
@@ -11098,7 +10650,7 @@ end K0309
 namespace K0310
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2010560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2010560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2010560
 theorem rows_verified : PairCheck.shiftedRows 2010560 = rows := firstRows _ _ good
@@ -11107,7 +10659,7 @@ end K0310
 namespace K0311
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1682880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1682880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1682880
 theorem rows_verified : PairCheck.shiftedRows 1682880 = rows := firstRows _ _ good
@@ -11116,7 +10668,7 @@ end K0311
 namespace K0312
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896448
 theorem rows_verified : PairCheck.shiftedRows 896448 = rows := firstRows _ _ good
@@ -11125,7 +10677,7 @@ end K0312
 namespace K0313
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765376
 theorem rows_verified : PairCheck.shiftedRows 765376 = rows := firstRows _ _ good
@@ -11134,7 +10686,7 @@ end K0313
 namespace K0314
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1813952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1813952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1813952
 theorem rows_verified : PairCheck.shiftedRows 1813952 = rows := firstRows _ _ good
@@ -11143,7 +10695,7 @@ end K0314
 namespace K0315
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 503232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 503232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 503232
 theorem rows_verified : PairCheck.shiftedRows 503232 = rows := firstRows _ _ good
@@ -11152,7 +10704,7 @@ end K0315
 namespace K0316
 def exceptional := partners (packedPairs [10767])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027520
 theorem rows_verified : PairCheck.shiftedRows 1027520 = rows := firstRows _ _ good
@@ -11161,7 +10713,7 @@ end K0316
 namespace K0317
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076096
 theorem rows_verified : PairCheck.shiftedRows 2076096 = rows := firstRows _ _ good
@@ -11170,7 +10722,7 @@ end K0317
 namespace K0318
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2026944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2026944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2026944
 theorem rows_verified : PairCheck.shiftedRows 2026944 = rows := firstRows _ _ good
@@ -11179,7 +10731,7 @@ end K0318
 namespace K0319
 def exceptional := partners (packedPairs [10767])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043904
 theorem rows_verified : PairCheck.shiftedRows 1043904 = rows := firstRows _ _ good
@@ -11188,7 +10740,7 @@ end K0319
 namespace K0320
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092480 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092480 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092480
 theorem rows_verified : PairCheck.shiftedRows 2092480 = rows := firstRows _ _ good
@@ -11197,7 +10749,7 @@ end K0320
 namespace K0321
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875392
 theorem rows_verified : PairCheck.shiftedRows 1875392 = rows := firstRows _ _ good
@@ -11206,7 +10758,7 @@ end K0321
 namespace K0322
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1678784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1678784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1678784
 theorem rows_verified : PairCheck.shiftedRows 1678784 = rows := firstRows _ _ good
@@ -11215,7 +10767,7 @@ end K0322
 namespace K0323
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940928
 theorem rows_verified : PairCheck.shiftedRows 1940928 = rows := firstRows _ _ good
@@ -11224,7 +10776,7 @@ end K0323
 namespace K0324
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 236992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 236992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 236992
 theorem rows_verified : PairCheck.shiftedRows 236992 = rows := firstRows _ _ good
@@ -11233,7 +10785,7 @@ end K0324
 namespace K0325
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761280 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761280 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761280
 theorem rows_verified : PairCheck.shiftedRows 761280 = rows := firstRows _ _ good
@@ -11242,7 +10794,7 @@ end K0325
 namespace K0326
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809856
 theorem rows_verified : PairCheck.shiftedRows 1809856 = rows := firstRows _ _ good
@@ -11251,7 +10803,7 @@ end K0326
 namespace K0327
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499136
 theorem rows_verified : PairCheck.shiftedRows 499136 = rows := firstRows _ _ good
@@ -11260,7 +10812,7 @@ end K0327
 namespace K0328
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023424
 theorem rows_verified : PairCheck.shiftedRows 1023424 = rows := firstRows _ _ good
@@ -11269,7 +10821,7 @@ end K0328
 namespace K0329
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072000 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072000 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072000
 theorem rows_verified : PairCheck.shiftedRows 2072000 = rows := firstRows _ _ good
@@ -11278,7 +10830,7 @@ end K0329
 namespace K0330
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957312
 theorem rows_verified : PairCheck.shiftedRows 1957312 = rows := firstRows _ _ good
@@ -11287,7 +10839,7 @@ end K0330
 namespace K0331
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826240
 theorem rows_verified : PairCheck.shiftedRows 1826240 = rows := firstRows _ _ good
@@ -11296,7 +10848,7 @@ end K0331
 namespace K0332
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039808
 theorem rows_verified : PairCheck.shiftedRows 1039808 = rows := firstRows _ _ good
@@ -11305,7 +10857,7 @@ end K0332
 namespace K0333
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088384
 theorem rows_verified : PairCheck.shiftedRows 2088384 = rows := firstRows _ _ good
@@ -11314,7 +10866,7 @@ end K0333
 namespace K0334
 def exceptional := partners (packedPairs [10383,10511])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 900544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 900544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 900544
 theorem rows_verified : PairCheck.shiftedRows 900544 = rows := firstRows _ _ good
@@ -11323,7 +10875,7 @@ end K0334
 namespace K0335
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769472
 theorem rows_verified : PairCheck.shiftedRows 769472 = rows := firstRows _ _ good
@@ -11332,7 +10884,7 @@ end K0335
 namespace K0336
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507328
 theorem rows_verified : PairCheck.shiftedRows 507328 = rows := firstRows _ _ good
@@ -11341,7 +10893,7 @@ end K0336
 namespace K0337
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555904
 theorem rows_verified : PairCheck.shiftedRows 1555904 = rows := firstRows _ _ good
@@ -11350,7 +10902,7 @@ end K0337
 namespace K0338
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031616
 theorem rows_verified : PairCheck.shiftedRows 1031616 = rows := firstRows _ _ good
@@ -11359,7 +10911,7 @@ end K0338
 namespace K0339
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080192
 theorem rows_verified : PairCheck.shiftedRows 2080192 = rows := firstRows _ _ good
@@ -11368,7 +10920,7 @@ end K0339
 namespace K0340
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096576 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096576 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096576
 theorem rows_verified : PairCheck.shiftedRows 2096576 = rows := firstRows _ _ good
@@ -11377,7 +10929,7 @@ end K0340
 namespace K0341
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818560
 theorem rows_verified : PairCheck.shiftedRows 1818560 = rows := firstRows _ _ good
@@ -11386,7 +10938,7 @@ end K0341
 namespace K0342
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507840
 theorem rows_verified : PairCheck.shiftedRows 507840 = rows := firstRows _ _ good
@@ -11395,7 +10947,7 @@ end K0342
 namespace K0343
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032128 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032128 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032128
 theorem rows_verified : PairCheck.shiftedRows 1032128 = rows := firstRows _ _ good
@@ -11404,7 +10956,7 @@ end K0343
 namespace K0344
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080704 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080704 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080704
 theorem rows_verified : PairCheck.shiftedRows 2080704 = rows := firstRows _ _ good
@@ -11413,7 +10965,7 @@ end K0344
 namespace K0345
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097088
 theorem rows_verified : PairCheck.shiftedRows 2097088 = rows := firstRows _ _ good
@@ -11422,7 +10974,7 @@ end K0345
 namespace K0346
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 299144 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 299144 exceptional := goodCertificate.checked
 abbrev rows := fastRows 299144
 theorem rows_verified : PairCheck.shiftedRows 299144 = rows := firstRows _ _ good
@@ -11431,7 +10983,7 @@ end K0346
 namespace K0347
 def exceptional := partners (packedPairs [1801,2318,2697,2706,5385,5394,6281,6290,10057,10574,10953,10962,13641,13650,14537,14546])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 102536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 102536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 102536
 theorem rows_verified : PairCheck.shiftedRows 102536 = rows := firstRows _ _ good
@@ -11440,7 +10992,7 @@ end K0347
 namespace K0348
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 364680 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 364680 exceptional := goodCertificate.checked
 abbrev rows := fastRows 364680
 theorem rows_verified : PairCheck.shiftedRows 364680 = rows := firstRows _ _ good
@@ -11449,7 +11001,7 @@ end K0348
 namespace K0349
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 888968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 888968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 888968
 theorem rows_verified : PairCheck.shiftedRows 888968 = rows := firstRows _ _ good
@@ -11458,7 +11010,7 @@ end K0349
 namespace K0350
 def exceptional := partners (packedPairs [7177,7186,7204,9373,9374,9387,9390,9395,9397,9631,9647,9655,9887,9903,9911,10525,10526,10539,10542,10547,10549,10655,10671,10679,11039,11055,11063,11711,12829,12830,12843,12846,12851,12853,12959,12975,12983,13087,13103,13111,14015,15167,15433,15442,15460,15563,15565,15571,15574,15589,15590,15691,15693,15699,15702,15717,15718,15947,15949,15955,15958,15973,15974])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 233608 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 233608 exceptional := goodCertificate.checked
 abbrev rows := fastRows 233608
 theorem rows_verified : PairCheck.shiftedRows 233608 = rows := firstRows _ _ good
@@ -11467,7 +11019,7 @@ end K0350
 namespace K0351
 def exceptional := partners (packedPairs [9359])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 495752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 495752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 495752
 theorem rows_verified : PairCheck.shiftedRows 495752 = rows := firstRows _ _ good
@@ -11476,7 +11028,7 @@ end K0351
 namespace K0352
 def exceptional := partners (packedPairs [9359,9367,9373,9374,9631,10511,10519,10525,10526,10655,11423,11551])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1020040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1020040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1020040
 theorem rows_verified : PairCheck.shiftedRows 1020040 = rows := firstRows _ _ good
@@ -11485,7 +11037,7 @@ end K0352
 namespace K0353
 def exceptional := partners (packedPairs [9359,9367,9373,9374,9383,9387,9390,9395,9397,9401,9402,9404,9631,9647,9655,9659,9661,9662,9887,9903,9911,9915,9917,9918,10511,10519,10525,10526,10535,10539,10542,10547,10549,10553,10554,10556,10655,10671,10679,10683,10685,10686,11039,11055,11063,11067,11069,11070,11423,11439,11447,11451,11453,11454,11551,11567,11575,11579,11581,11582,11711,12815,12823,12829,12830,12839,12843,12846,12851,12853,12857,12858,12860,12959,12975,12983,12987,12989,12990,13087,13103,13111,13115,13117,13118,13471,13487,13495,13499,13501,13502,13855,13871,13879,13883,13885,13886,14015,14623,14639,14647,14651,14653,14654,14879,14895,14903,14907,14909,14910,15167])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2068616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2068616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2068616
 theorem rows_verified : PairCheck.shiftedRows 2068616 = rows := firstRows _ _ good
@@ -11494,7 +11046,7 @@ end K0353
 namespace K0354
 def exceptional := partners (packedPairs [512,641,642,769,770,899,1029,1030,1159,1287,1537,1538,1544,1673,1795,1801,1802,1931,2053,2054,2060,2183,2190,2311,2317,2318,2447,2561,2562,2568,2576,2691,2697,2698,2705,2706,2825,2834,2955,2963,3079,3086,3093,3215,3223,3343,3351,3587,3593,3594,3601,3602,3608,3723,3731,3737,3738,3851,3859,3865,3866,3995,4101,4102,4108,4116,4231,4237,4238,4245,4246,4252,4359,4366,4373,4380,4495,4503,4509,4510,4609,4610,4616,4624,4640,4745,4754,4769,4867,4873,4874,4881,4882,4888,4897,4898,5003,5011,5017,5018,5027,5127,5133,5134,5141,5142,5148,5157,5158,5263,5271,5275,5277,5278,5279,5287,5391,5399,5405,5406,5415,5535,5641,5650,5665,5672,5791,5801,5899,5907,5913,5914,5923,5929,5930,6059,6151,6158,6165,6172,6182,6287,6295,6301,6302,6311,6318,6415,6423,6429,6430,6439,6446,6559,6569,6659,6665,6666,6673,6674,6680,6689,6690,6696,6704,6795,6803,6809,6810,6819,6825,6826,6833,6834,6923,6931,6937,6938,6947,6953,6954,6961,6962,7067,7081,7083,7085,7091,7183,7191,7197,7198,7207,7214,7221,7222,7327,7343,7351,7455,7465,7479,7691,7699,7705,7706,7715,7721,7722,7729,7730,7736,7851,7865,7963,7977,7979,7981,7987,7993,7994,8123,8197,8198,8204,8212,8228,8327,8334,8341,8348,8358,8372,8455,8461,8462,8469,8470,8476,8485,8486,8492,8500,8591,8599,8605,8606,8615,8622,8629,8630,8636,8705,8706,8712,8720,8736,8768,8835,8841,8842,8849,8850,8856,8865,8866,8872,8880,8897,8898,8969,8978,8993,9000,9026,9099,9107,9113,9114,9123,9129,9130,9137,9138,9144,9155,9223,9230,9237,9244,9254,9268,9285,9359,9367,9373,9374,9383,9390,9397,9398,9404,9415,9487,9495,9501,9502,9511,9518,9525,9526,9532,9543,9631,9641,9655,9662,9731,9737,9738,9745,9746,9752,9761,9762,9768,9776,9793,9794,9800,9867,9875,9881,9882,9891,9897,9898,9905,9906,9912,9923,9929,9930,9995,10003,10009,10010,10019,10025,10026,10033,10034,10040,10051,10057,10058,10139,10153,10155,10157,10163,10169,10170,10187,10247,10253,10254,10261,10262,10268,10277,10278,10284,10292,10309,10310,10316,10383,10391,10397,10398,10407,10414,10421,10422,10428,10439,10445,10446,10511,10519,10523,10525,10526,10527,10535,10541,10542,10547,10549,10550,10551,10554,10556,10558,10567,10571,10573,10574,10575,10655,10671,10679,10685,10686,10703,10761,10770,10785,10792,10818,10832,10891,10899,10905,10906,10915,10921,10922,10929,10930,10936,10947,10953,10954,10961,10962,11039,11049,11063,11070,11087,11090,11179,11193,11219,11279,11287,11293,11294,11303,11310,11317,11318,11324,11335,11341,11342,11349,11423,11433,11447,11454,11471,11474,11551,11567,11575,11581,11582,11599,11607,11711,11787,11795,11801,11802,11811,11817,11818,11825,11826,11832,11843,11849,11850,11857,11858,11864,11931,11945,11947,11949,11955,11961,11962,11979,11986,11987,11990,11993,11994,12075,12089,12115,12122,12219,12251,12295,12302,12309,12316,12326,12340,12357,12364,12431,12439,12445,12446,12455,12462,12469,12470,12476,12487,12493,12494,12501,12508,12559,12567,12573,12574,12583,12590,12597,12598,12604,12615,12621,12622,12629,12636,12703,12713,12727,12734,12751,12754,12765,12803,12809,12810,12817,12818,12824,12833,12834,12840,12848,12865,12866,12872,12880,12896,12939,12947,12953,12954,12963,12969,12970,12977,12978,12984,12995,13001,13002,13009,13010,13016,13025,13026,13067,13075,13081,13082,13091,13097,13098,13105,13106,13112,13123,13129,13130,13137,13138,13144,13153,13154,13211,13225,13227,13229,13235,13241,13242,13259,13266,13267,13270,13273,13274,13283,13327,13335,13341,13342,13351,13358,13365,13366,13372,13383,13389,13390,13397,13404,13413,13414,13471,13487,13495,13501,13502,13519,13527,13533,13534,13543,13599,13609,13623,13630,13647,13650,13661,13671,13759,13791,13835,13843,13849,13850,13859,13865,13866,13873,13874,13880,13891,13897,13898,13905,13906,13912,13921,13922,13928,13995,14009,14035,14042,14057,14107,14121,14123,14125,14131,14137,14138,14155,14162,14163,14166,14169,14170,14179,14185,14186,14267,14299,14315,14351,14359,14365,14366,14375,14382,14389,14390,14396,14407,14413,14414,14421,14428,14437,14438,14444,14495,14505,14519,14526,14543,14546,14557,14567,14574,14623,14639,14647,14653,14654,14671,14679,14685,14686,14695,14701,14702,14783,14815,14831,14859,14867,14873,14874,14883,14889,14890,14897,14898,14904,14915,14921,14922,14929,14930,14936,14945,14946,14952,14960,15003,15017,15019,15021,15027,15033,15034,15051,15058,15059,15062,15065,15066,15075,15081,15082,15089,15090,15147,15161,15187,15194,15209,15218,15291,15323,15339,15347,15391,15401,15415,15422,15439,15442,15453,15463,15470,15477,15551,15583,15599,15607,15679,15711,15727,15735,15899,15913,15915,15917,15923,15929,15930,15947,15954,15955,15958,15961,15962,15971,15977,15978,15985,15986,15992,16059,16091,16107,16115,16121,16122,16187,16219,16235,16243,16249,16250,16379])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 599176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 599176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 599176
 theorem rows_verified : PairCheck.shiftedRows 599176 = rows := firstRows _ _ good
@@ -11503,7 +11055,7 @@ end K0354
 namespace K0355
 def exceptional := partners (packedPairs [1159,1801,2697,3593,4231,4238,4245,4252,4873,4897,5127,5134,5141,5148,5158,5263,5271,5275,5277,5278,5287,5929,6569,6665,6689,6696,6825,6953,7465,7721,9129,9897,10025,10921,11817,12969,13097,13865,14889])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 730248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 730248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 730248
 theorem rows_verified : PairCheck.shiftedRows 730248 = rows := firstRows _ _ good
@@ -11512,7 +11064,7 @@ end K0355
 namespace K0356
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1352840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1352840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1352840
 theorem rows_verified : PairCheck.shiftedRows 1352840 = rows := firstRows _ _ good
@@ -11521,7 +11073,7 @@ end K0356
 namespace K0357
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 435336 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 435336 exceptional := goodCertificate.checked
 abbrev rows := fastRows 435336
 theorem rows_verified : PairCheck.shiftedRows 435336 = rows := firstRows _ _ good
@@ -11530,7 +11082,7 @@ end K0357
 namespace K0358
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1483912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1483912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1483912
 theorem rows_verified : PairCheck.shiftedRows 1483912 = rows := firstRows _ _ good
@@ -11539,7 +11091,7 @@ end K0358
 namespace K0359
 def exceptional := partners (packedPairs [1159,2318,2697,3602,4231,4245,4882,5134,5148,5158,5263,5271,5277,5287,5535,6674,6696,6825,7083,7327,7351,8455,8469,9129,9737,9761,9794,9897,10025,10247,10261,10316,10511,10519,10525,10535,10549,10567,10573,10574,10703,10921,10962,11551,11575,11817,11858,11987,12809,12833,12866,12880,12969,13010,13097,13138,13267,13519,13533,13543,13865,13906,14123,14137,14170,14623,14647,14702,14889,14930,15059,15081,15915,15929,15962,15986])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 631944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 631944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 631944
 theorem rows_verified : PairCheck.shiftedRows 631944 = rows := firstRows _ _ good
@@ -11548,7 +11100,7 @@ end K0359
 namespace K0360
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 369800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 369800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 369800
 theorem rows_verified : PairCheck.shiftedRows 369800 = rows := firstRows _ _ good
@@ -11557,7 +11109,7 @@ end K0360
 namespace K0361
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1418376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1418376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1418376
 theorem rows_verified : PairCheck.shiftedRows 1418376 = rows := firstRows _ _ good
@@ -11566,7 +11118,7 @@ end K0361
 namespace K0362
 def exceptional := partners (packedPairs [4882,6674,9129,10025,10511,10525,10921,11817,13138,14930])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 894088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 894088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 894088
 theorem rows_verified : PairCheck.shiftedRows 894088 = rows := firstRows _ _ good
@@ -11575,7 +11127,7 @@ end K0362
 namespace K0363
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1942664 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1942664 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1942664
 theorem rows_verified : PairCheck.shiftedRows 1942664 = rows := firstRows _ _ good
@@ -11584,7 +11136,7 @@ end K0363
 namespace K0364
 def exceptional := partners (packedPairs [5263,5277,5278,5287,5929,6825,6953,7721,9006,9020,10511,10525,10535,10549,10554,10798,10812,11070,13471,13495])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 763016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 763016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 763016
 theorem rows_verified : PairCheck.shiftedRows 763016 = rows := firstRows _ _ good
@@ -11593,7 +11145,7 @@ end K0364
 namespace K0365
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 500872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 500872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 500872
 theorem rows_verified : PairCheck.shiftedRows 500872 = rows := firstRows _ _ good
@@ -11602,7 +11154,7 @@ end K0365
 namespace K0366
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1549448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1549448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1549448
 theorem rows_verified : PairCheck.shiftedRows 1549448 = rows := firstRows _ _ good
@@ -11611,7 +11163,7 @@ end K0366
 namespace K0367
 def exceptional := partners (packedPairs [5271,5278,5287,5929,6825,7721,10535,10542,10549,10556,14015])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1025160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1025160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1025160
 theorem rows_verified : PairCheck.shiftedRows 1025160 = rows := firstRows _ _ good
@@ -11620,7 +11172,7 @@ end K0367
 namespace K0368
 def exceptional := partners (packedPairs [10519,10526,10550])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2073736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2073736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2073736
 theorem rows_verified : PairCheck.shiftedRows 2073736 = rows := firstRows _ _ good
@@ -11629,7 +11181,7 @@ end K0368
 namespace K0369
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 398472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 398472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 398472
 theorem rows_verified : PairCheck.shiftedRows 398472 = rows := firstRows _ _ good
@@ -11638,7 +11190,7 @@ end K0369
 namespace K0370
 def exceptional := partners (packedPairs [4238,4252,9761])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 595080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 595080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 595080
 theorem rows_verified : PairCheck.shiftedRows 595080 = rows := firstRows _ _ good
@@ -11647,7 +11199,7 @@ end K0370
 namespace K0371
 def exceptional := partners (packedPairs [4252,5275,5791,6565,7201,7465,7597,7717,8476,8504,9011,9020,9637,9670,10523,10554,11039,11067,11297,11330,11433,11474,11693,11734,11813,11846,15397,15401,15430,15442])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 201864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 201864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 201864
 theorem rows_verified : PairCheck.shiftedRows 201864 = rows := firstRows _ _ good
@@ -11656,7 +11208,7 @@ end K0371
 namespace K0372
 def exceptional := partners (packedPairs [5915,7707,9754])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 726152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 726152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 726152
 theorem rows_verified : PairCheck.shiftedRows 726152 = rows := firstRows _ _ good
@@ -11665,7 +11217,7 @@ end K0372
 namespace K0373
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 464008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 464008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 464008
 theorem rows_verified : PairCheck.shiftedRows 464008 = rows := firstRows _ _ good
@@ -11674,7 +11226,7 @@ end K0373
 namespace K0374
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 988296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 988296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 988296
 theorem rows_verified : PairCheck.shiftedRows 988296 = rows := firstRows _ _ good
@@ -11683,7 +11235,7 @@ end K0374
 namespace K0375
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 431240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 431240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 431240
 theorem rows_verified : PairCheck.shiftedRows 431240 = rows := firstRows _ _ good
@@ -11692,7 +11244,7 @@ end K0375
 namespace K0376
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1479816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1479816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1479816
 theorem rows_verified : PairCheck.shiftedRows 1479816 = rows := firstRows _ _ good
@@ -11701,7 +11253,7 @@ end K0376
 namespace K0377
 def exceptional := partners (packedPairs [11858])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1152136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1152136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1152136
 theorem rows_verified : PairCheck.shiftedRows 1152136 = rows := firstRows _ _ good
@@ -11710,7 +11262,7 @@ end K0377
 namespace K0378
 def exceptional := partners (packedPairs [4238,4252,12990])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 627848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 627848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 627848
 theorem rows_verified : PairCheck.shiftedRows 627848 = rows := firstRows _ _ good
@@ -11719,7 +11271,7 @@ end K0378
 namespace K0379
 def exceptional := partners (packedPairs [10519,10523,10550,10554])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1676424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1676424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1676424
 theorem rows_verified : PairCheck.shiftedRows 1676424 = rows := firstRows _ _ good
@@ -11728,7 +11280,7 @@ end K0379
 namespace K0380
 def exceptional := partners (packedPairs [4766,7717,10526,10556])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 365704 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 365704 exceptional := goodCertificate.checked
 abbrev rows := fastRows 365704
 theorem rows_verified : PairCheck.shiftedRows 365704 = rows := firstRows _ _ good
@@ -11737,7 +11289,7 @@ end K0380
 namespace K0381
 def exceptional := partners (packedPairs [10554,13471])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 889992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 889992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 889992
 theorem rows_verified : PairCheck.shiftedRows 889992 = rows := firstRows _ _ good
@@ -11746,7 +11298,7 @@ end K0381
 namespace K0382
 def exceptional := partners (packedPairs [5925,10686])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 234632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 234632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 234632
 theorem rows_verified : PairCheck.shiftedRows 234632 = rows := firstRows _ _ good
@@ -11755,7 +11307,7 @@ end K0382
 namespace K0383
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1283208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1283208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1283208
 theorem rows_verified : PairCheck.shiftedRows 1283208 = rows := firstRows _ _ good
@@ -11764,7 +11316,7 @@ end K0383
 namespace K0384
 def exceptional := partners (packedPairs [12959,13650,15442])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 758920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 758920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 758920
 theorem rows_verified : PairCheck.shiftedRows 758920 = rows := firstRows _ _ good
@@ -11773,7 +11325,7 @@ end K0384
 namespace K0385
 def exceptional := partners (packedPairs [10542,10556,12983,14015])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1807496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1807496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1807496
 theorem rows_verified : PairCheck.shiftedRows 1807496 = rows := firstRows _ _ good
@@ -11782,7 +11334,7 @@ end K0385
 namespace K0386
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 496776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 496776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 496776
 theorem rows_verified : PairCheck.shiftedRows 496776 = rows := firstRows _ _ good
@@ -11791,7 +11343,7 @@ end K0386
 namespace K0387
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1545352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1545352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1545352
 theorem rows_verified : PairCheck.shiftedRows 1545352 = rows := firstRows _ _ good
@@ -11800,7 +11352,7 @@ end K0387
 namespace K0388
 def exceptional := partners (packedPairs [10554,11070])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1021064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1021064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1021064
 theorem rows_verified : PairCheck.shiftedRows 1021064 = rows := firstRows _ _ good
@@ -11809,7 +11361,7 @@ end K0388
 namespace K0389
 def exceptional := partners (packedPairs [10526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2069640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2069640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2069640
 theorem rows_verified : PairCheck.shiftedRows 2069640 = rows := firstRows _ _ good
@@ -11818,7 +11370,7 @@ end K0389
 namespace K0390
 def exceptional := partners (packedPairs [5263,5271,5275,5277,5278,5791,10511,10519,10523,10525,10526,11039])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 734344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 734344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 734344
 theorem rows_verified : PairCheck.shiftedRows 734344 = rows := firstRows _ _ good
@@ -11827,7 +11379,7 @@ end K0390
 namespace K0391
 def exceptional := partners (packedPairs [5263,5271,5275,5277,5278,5791,10511,10519,10523,10525,10526,11039])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1782920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1782920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1782920
 theorem rows_verified : PairCheck.shiftedRows 1782920 = rows := firstRows _ _ good
@@ -11836,7 +11388,7 @@ end K0391
 namespace K0392
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1488008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1488008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1488008
 theorem rows_verified : PairCheck.shiftedRows 1488008 = rows := firstRows _ _ good
@@ -11845,7 +11397,7 @@ end K0392
 namespace K0393
 def exceptional := partners (packedPairs [5791,10519,10526,10686])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1684616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1684616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1684616
 theorem rows_verified : PairCheck.shiftedRows 1684616 = rows := firstRows _ _ good
@@ -11854,7 +11406,7 @@ end K0393
 namespace K0394
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1422472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1422472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1422472
 theorem rows_verified : PairCheck.shiftedRows 1422472 = rows := firstRows _ _ good
@@ -11863,7 +11415,7 @@ end K0394
 namespace K0395
 def exceptional := partners (packedPairs [5263,5277,10519,10526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 898184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 898184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 898184
 theorem rows_verified : PairCheck.shiftedRows 898184 = rows := firstRows _ _ good
@@ -11872,7 +11424,7 @@ end K0395
 namespace K0396
 def exceptional := partners (packedPairs [5791,10519,10526,14623])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1946760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1946760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1946760
 theorem rows_verified : PairCheck.shiftedRows 1946760 = rows := firstRows _ _ good
@@ -11881,7 +11433,7 @@ end K0396
 namespace K0397
 def exceptional := partners (packedPairs [5278,10526,13471])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 767112 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 767112 exceptional := goodCertificate.checked
 abbrev rows := fastRows 767112
 theorem rows_verified : PairCheck.shiftedRows 767112 = rows := firstRows _ _ good
@@ -11890,7 +11442,7 @@ end K0397
 namespace K0398
 def exceptional := partners (packedPairs [5791,10526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1815688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1815688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1815688
 theorem rows_verified : PairCheck.shiftedRows 1815688 = rows := firstRows _ _ good
@@ -11899,7 +11451,7 @@ end K0398
 namespace K0399
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 504968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 504968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 504968
 theorem rows_verified : PairCheck.shiftedRows 504968 = rows := firstRows _ _ good
@@ -11908,7 +11460,7 @@ end K0399
 namespace K0400
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1553544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1553544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1553544
 theorem rows_verified : PairCheck.shiftedRows 1553544 = rows := firstRows _ _ good
@@ -11917,7 +11469,7 @@ end K0400
 namespace K0401
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1029256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1029256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1029256
 theorem rows_verified : PairCheck.shiftedRows 1029256 = rows := firstRows _ _ good
@@ -11926,7 +11478,7 @@ end K0401
 namespace K0402
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2077832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2077832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2077832
 theorem rows_verified : PairCheck.shiftedRows 2077832 = rows := firstRows _ _ good
@@ -11935,7 +11487,7 @@ end K0402
 namespace K0403
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1879176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1879176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1879176
 theorem rows_verified : PairCheck.shiftedRows 1879176 = rows := firstRows _ _ good
@@ -11944,7 +11496,7 @@ end K0403
 namespace K0404
 def exceptional := partners (packedPairs [5277,5535,9887])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 961672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 961672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 961672
 theorem rows_verified : PairCheck.shiftedRows 961672 = rows := firstRows _ _ good
@@ -11953,7 +11505,7 @@ end K0404
 namespace K0405
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2010248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2010248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2010248
 theorem rows_verified : PairCheck.shiftedRows 2010248 = rows := firstRows _ _ good
@@ -11962,7 +11514,7 @@ end K0405
 namespace K0406
 def exceptional := partners (packedPairs [1801,2318,2697,2706,5134,5141,5263,5271,5929,6665,6674,6696,6825,6953,7083,9737,9746,9768,9897,10025,10155,10254,10261,10292,10316,10511,10519,10542,10549,10550,10573,10574,10679,10703,10921,10962,13495,13519,13865,13906,14123,14163,14185,14647,14671,14702,14889,14930,15019,15059,15081,15090])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 633992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 633992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 633992
 theorem rows_verified : PairCheck.shiftedRows 633992 = rows := firstRows _ _ good
@@ -11971,7 +11523,7 @@ end K0406
 namespace K0407
 def exceptional := partners (packedPairs [6825,10025,10549,10574])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1682568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1682568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1682568
 theorem rows_verified : PairCheck.shiftedRows 1682568 = rows := firstRows _ _ good
@@ -11980,7 +11532,7 @@ end K0407
 namespace K0408
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1420424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1420424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1420424
 theorem rows_verified : PairCheck.shiftedRows 1420424 = rows := firstRows _ _ good
@@ -11989,7 +11541,7 @@ end K0408
 namespace K0409
 def exceptional := partners (packedPairs [14930])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896136
 theorem rows_verified : PairCheck.shiftedRows 896136 = rows := firstRows _ _ good
@@ -11998,7 +11550,7 @@ end K0409
 namespace K0410
 def exceptional := partners (packedPairs [10511])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1944712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1944712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1944712
 theorem rows_verified : PairCheck.shiftedRows 1944712 = rows := firstRows _ _ good
@@ -12007,7 +11559,7 @@ end K0410
 namespace K0411
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 240776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 240776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 240776
 theorem rows_verified : PairCheck.shiftedRows 240776 = rows := firstRows _ _ good
@@ -12016,7 +11568,7 @@ end K0411
 namespace K0412
 def exceptional := partners (packedPairs [5277,5278,7721,14623])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765064
 theorem rows_verified : PairCheck.shiftedRows 765064 = rows := firstRows _ _ good
@@ -12025,7 +11577,7 @@ end K0412
 namespace K0413
 def exceptional := partners (packedPairs [10511])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1813640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1813640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1813640
 theorem rows_verified : PairCheck.shiftedRows 1813640 = rows := firstRows _ _ good
@@ -12034,7 +11586,7 @@ end K0413
 namespace K0414
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 502920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 502920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 502920
 theorem rows_verified : PairCheck.shiftedRows 502920 = rows := firstRows _ _ good
@@ -12043,7 +11595,7 @@ end K0414
 namespace K0415
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1551496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1551496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1551496
 theorem rows_verified : PairCheck.shiftedRows 1551496 = rows := firstRows _ _ good
@@ -12052,7 +11604,7 @@ end K0415
 namespace K0416
 def exceptional := partners (packedPairs [6825,7721])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027208
 theorem rows_verified : PairCheck.shiftedRows 1027208 = rows := firstRows _ _ good
@@ -12061,7 +11613,7 @@ end K0416
 namespace K0417
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2075784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2075784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2075784
 theorem rows_verified : PairCheck.shiftedRows 2075784 = rows := firstRows _ _ good
@@ -12070,7 +11622,7 @@ end K0417
 namespace K0418
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 912520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 912520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 912520
 theorem rows_verified : PairCheck.shiftedRows 912520 = rows := firstRows _ _ good
@@ -12079,7 +11631,7 @@ end K0418
 namespace K0419
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961096
 theorem rows_verified : PairCheck.shiftedRows 1961096 = rows := firstRows _ _ good
@@ -12088,7 +11640,7 @@ end K0419
 namespace K0420
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043592 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043592 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043592
 theorem rows_verified : PairCheck.shiftedRows 1043592 = rows := firstRows _ _ good
@@ -12097,7 +11649,7 @@ end K0420
 namespace K0421
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092168
 theorem rows_verified : PairCheck.shiftedRows 2092168 = rows := firstRows _ _ good
@@ -12106,7 +11658,7 @@ end K0421
 namespace K0422
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 924808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 924808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 924808
 theorem rows_verified : PairCheck.shiftedRows 924808 = rows := firstRows _ _ good
@@ -12115,7 +11667,7 @@ end K0422
 namespace K0423
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1973384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1973384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1973384
 theorem rows_verified : PairCheck.shiftedRows 1973384 = rows := firstRows _ _ good
@@ -12124,7 +11676,7 @@ end K0423
 namespace K0424
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1514632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1514632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1514632
 theorem rows_verified : PairCheck.shiftedRows 1514632 = rows := firstRows _ _ good
@@ -12133,7 +11685,7 @@ end K0424
 namespace K0425
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875080
 theorem rows_verified : PairCheck.shiftedRows 1875080 = rows := firstRows _ _ good
@@ -12142,7 +11694,7 @@ end K0425
 namespace K0426
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1481864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1481864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1481864
 theorem rows_verified : PairCheck.shiftedRows 1481864 = rows := firstRows _ _ good
@@ -12151,7 +11703,7 @@ end K0426
 namespace K0427
 def exceptional := partners (packedPairs [9404])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 957576 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 957576 exceptional := goodCertificate.checked
 abbrev rows := fastRows 957576
 theorem rows_verified : PairCheck.shiftedRows 957576 = rows := firstRows _ _ good
@@ -12160,7 +11712,7 @@ end K0427
 namespace K0428
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2006152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2006152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2006152
 theorem rows_verified : PairCheck.shiftedRows 2006152 = rows := firstRows _ _ good
@@ -12169,7 +11721,7 @@ end K0428
 namespace K0429
 def exceptional := partners (packedPairs [9359])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416328
 theorem rows_verified : PairCheck.shiftedRows 1416328 = rows := firstRows _ _ good
@@ -12178,7 +11730,7 @@ end K0429
 namespace K0430
 def exceptional := partners (packedPairs [9359,9367,10511,10519,11423,11551,13471,14623])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892040
 theorem rows_verified : PairCheck.shiftedRows 892040 = rows := firstRows _ _ good
@@ -12187,7 +11739,7 @@ end K0430
 namespace K0431
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940616
 theorem rows_verified : PairCheck.shiftedRows 1940616 = rows := firstRows _ _ good
@@ -12196,7 +11748,7 @@ end K0431
 namespace K0432
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285256
 theorem rows_verified : PairCheck.shiftedRows 1285256 = rows := firstRows _ _ good
@@ -12205,7 +11757,7 @@ end K0432
 namespace K0433
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498824 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498824 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498824
 theorem rows_verified : PairCheck.shiftedRows 498824 = rows := firstRows _ _ good
@@ -12214,7 +11766,7 @@ end K0433
 namespace K0434
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547400
 theorem rows_verified : PairCheck.shiftedRows 1547400 = rows := firstRows _ _ good
@@ -12223,7 +11775,7 @@ end K0434
 namespace K0435
 def exceptional := partners (packedPairs [9404,10556])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023112 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023112 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023112
 theorem rows_verified : PairCheck.shiftedRows 1023112 = rows := firstRows _ _ good
@@ -12232,7 +11784,7 @@ end K0435
 namespace K0436
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071688
 theorem rows_verified : PairCheck.shiftedRows 2071688 = rows := firstRows _ _ good
@@ -12241,7 +11793,7 @@ end K0436
 namespace K0437
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 965768 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 965768 exceptional := goodCertificate.checked
 abbrev rows := fastRows 965768
 theorem rows_verified : PairCheck.shiftedRows 965768 = rows := firstRows _ _ good
@@ -12250,7 +11802,7 @@ end K0437
 namespace K0438
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2014344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2014344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2014344
 theorem rows_verified : PairCheck.shiftedRows 2014344 = rows := firstRows _ _ good
@@ -12259,7 +11811,7 @@ end K0438
 namespace K0439
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 900232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 900232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 900232
 theorem rows_verified : PairCheck.shiftedRows 900232 = rows := firstRows _ _ good
@@ -12268,7 +11820,7 @@ end K0439
 namespace K0440
 def exceptional := partners (packedPairs [10519,10526])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1948808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1948808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1948808
 theorem rows_verified : PairCheck.shiftedRows 1948808 = rows := firstRows _ _ good
@@ -12277,7 +11829,7 @@ end K0440
 namespace K0441
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769160
 theorem rows_verified : PairCheck.shiftedRows 769160 = rows := firstRows _ _ good
@@ -12286,7 +11838,7 @@ end K0441
 namespace K0442
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817736
 theorem rows_verified : PairCheck.shiftedRows 1817736 = rows := firstRows _ _ good
@@ -12295,7 +11847,7 @@ end K0442
 namespace K0443
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507016
 theorem rows_verified : PairCheck.shiftedRows 507016 = rows := firstRows _ _ good
@@ -12304,7 +11856,7 @@ end K0443
 namespace K0444
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555592 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555592 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555592
 theorem rows_verified : PairCheck.shiftedRows 1555592 = rows := firstRows _ _ good
@@ -12313,7 +11865,7 @@ end K0444
 namespace K0445
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031304
 theorem rows_verified : PairCheck.shiftedRows 1031304 = rows := firstRows _ _ good
@@ -12322,7 +11874,7 @@ end K0445
 namespace K0446
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079880
 theorem rows_verified : PairCheck.shiftedRows 2079880 = rows := firstRows _ _ good
@@ -12331,7 +11883,7 @@ end K0446
 namespace K0447
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047688
 theorem rows_verified : PairCheck.shiftedRows 1047688 = rows := firstRows _ _ good
@@ -12340,7 +11892,7 @@ end K0447
 namespace K0448
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096264
 theorem rows_verified : PairCheck.shiftedRows 2096264 = rows := firstRows _ _ good
@@ -12349,7 +11901,7 @@ end K0448
 namespace K0449
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 727432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 727432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 727432
 theorem rows_verified : PairCheck.shiftedRows 727432 = rows := firstRows _ _ good
@@ -12358,7 +11910,7 @@ end K0449
 namespace K0450
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1776008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1776008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1776008
 theorem rows_verified : PairCheck.shiftedRows 1776008 = rows := firstRows _ _ good
@@ -12367,7 +11919,7 @@ end K0450
 namespace K0451
 def exceptional := partners (packedPairs [8633,9373,9389,9401,9529,9631,9647,15051,15947])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 366984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 366984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 366984
 theorem rows_verified : PairCheck.shiftedRows 366984 = rows := firstRows _ _ good
@@ -12376,7 +11928,7 @@ end K0451
 namespace K0452
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891272
 theorem rows_verified : PairCheck.shiftedRows 891272 = rows := firstRows _ _ good
@@ -12385,7 +11937,7 @@ end K0452
 namespace K0453
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 235912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 235912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 235912
 theorem rows_verified : PairCheck.shiftedRows 235912 = rows := firstRows _ _ good
@@ -12394,7 +11946,7 @@ end K0453
 namespace K0454
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 760200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 760200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 760200
 theorem rows_verified : PairCheck.shiftedRows 760200 = rows := firstRows _ _ good
@@ -12403,7 +11955,7 @@ end K0454
 namespace K0455
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1808776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1808776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1808776
 theorem rows_verified : PairCheck.shiftedRows 1808776 = rows := firstRows _ _ good
@@ -12412,7 +11964,7 @@ end K0455
 namespace K0456
 def exceptional := partners (packedPairs [9401])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498056
 theorem rows_verified : PairCheck.shiftedRows 498056 = rows := firstRows _ _ good
@@ -12421,7 +11973,7 @@ end K0456
 namespace K0457
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022344
 theorem rows_verified : PairCheck.shiftedRows 1022344 = rows := firstRows _ _ good
@@ -12430,7 +11982,7 @@ end K0457
 namespace K0458
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2070920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2070920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2070920
 theorem rows_verified : PairCheck.shiftedRows 2070920 = rows := firstRows _ _ good
@@ -12439,7 +11991,7 @@ end K0458
 namespace K0459
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1792392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1792392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1792392
 theorem rows_verified : PairCheck.shiftedRows 1792392 = rows := firstRows _ _ good
@@ -12448,7 +12000,7 @@ end K0459
 namespace K0460
 def exceptional := partners (packedPairs [9359])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1890696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1890696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1890696
 theorem rows_verified : PairCheck.shiftedRows 1890696 = rows := firstRows _ _ good
@@ -12457,7 +12009,7 @@ end K0460
 namespace K0461
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1694088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1694088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1694088
 theorem rows_verified : PairCheck.shiftedRows 1694088 = rows := firstRows _ _ good
@@ -12466,7 +12018,7 @@ end K0461
 namespace K0462
 def exceptional := partners (packedPairs [6943])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 907656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 907656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 907656
 theorem rows_verified : PairCheck.shiftedRows 907656 = rows := firstRows _ _ good
@@ -12475,7 +12027,7 @@ end K0462
 namespace K0463
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1956232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1956232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1956232
 theorem rows_verified : PairCheck.shiftedRows 1956232 = rows := firstRows _ _ good
@@ -12484,7 +12036,7 @@ end K0463
 namespace K0464
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 776584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 776584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 776584
 theorem rows_verified : PairCheck.shiftedRows 776584 = rows := firstRows _ _ good
@@ -12493,7 +12045,7 @@ end K0464
 namespace K0465
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1825160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1825160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1825160
 theorem rows_verified : PairCheck.shiftedRows 1825160 = rows := firstRows _ _ good
@@ -12502,7 +12054,7 @@ end K0465
 namespace K0466
 def exceptional := partners (packedPairs [3471,3727,5519,5775,6943,6959,7311,7346,7348,7606,7862])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 514440 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 514440 exceptional := goodCertificate.checked
 abbrev rows := fastRows 514440
 theorem rows_verified : PairCheck.shiftedRows 514440 = rows := firstRows _ _ good
@@ -12511,7 +12063,7 @@ end K0466
 namespace K0467
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1038728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1038728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1038728
 theorem rows_verified : PairCheck.shiftedRows 1038728 = rows := firstRows _ _ good
@@ -12520,7 +12072,7 @@ end K0467
 namespace K0468
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2087304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2087304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2087304
 theorem rows_verified : PairCheck.shiftedRows 2087304 = rows := firstRows _ _ good
@@ -12529,7 +12081,7 @@ end K0468
 namespace K0469
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1893768 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1893768 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1893768
 theorem rows_verified : PairCheck.shiftedRows 1893768 = rows := firstRows _ _ good
@@ -12538,7 +12090,7 @@ end K0469
 namespace K0470
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1435016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1435016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1435016
 theorem rows_verified : PairCheck.shiftedRows 1435016 = rows := firstRows _ _ good
@@ -12547,7 +12099,7 @@ end K0470
 namespace K0471
 def exceptional := partners (packedPairs [5263,5287,5929,13543,14185])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 910728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 910728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 910728
 theorem rows_verified : PairCheck.shiftedRows 910728 = rows := firstRows _ _ good
@@ -12556,7 +12108,7 @@ end K0471
 namespace K0472
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1959304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1959304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1959304
 theorem rows_verified : PairCheck.shiftedRows 1959304 = rows := firstRows _ _ good
@@ -12565,7 +12117,7 @@ end K0472
 namespace K0473
 def exceptional := partners (packedPairs [5263])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1303944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1303944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1303944
 theorem rows_verified : PairCheck.shiftedRows 1303944 = rows := firstRows _ _ good
@@ -12574,7 +12126,7 @@ end K0473
 namespace K0474
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 779656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 779656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 779656
 theorem rows_verified : PairCheck.shiftedRows 779656 = rows := firstRows _ _ good
@@ -12583,7 +12135,7 @@ end K0474
 namespace K0475
 def exceptional := partners (packedPairs [13471])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1828232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1828232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1828232
 theorem rows_verified : PairCheck.shiftedRows 1828232 = rows := firstRows _ _ good
@@ -12592,7 +12144,7 @@ end K0475
 namespace K0476
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 517512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 517512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 517512
 theorem rows_verified : PairCheck.shiftedRows 517512 = rows := firstRows _ _ good
@@ -12601,7 +12153,7 @@ end K0476
 namespace K0477
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1566088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1566088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1566088
 theorem rows_verified : PairCheck.shiftedRows 1566088 = rows := firstRows _ _ good
@@ -12610,7 +12162,7 @@ end K0477
 namespace K0478
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1041800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1041800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1041800
 theorem rows_verified : PairCheck.shiftedRows 1041800 = rows := firstRows _ _ good
@@ -12619,7 +12171,7 @@ end K0478
 namespace K0479
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2090376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2090376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2090376
 theorem rows_verified : PairCheck.shiftedRows 2090376 = rows := firstRows _ _ good
@@ -12628,7 +12180,7 @@ end K0479
 namespace K0480
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1985928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1985928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1985928
 theorem rows_verified : PairCheck.shiftedRows 1985928 = rows := firstRows _ _ good
@@ -12637,7 +12189,7 @@ end K0480
 namespace K0481
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1920392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1920392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1920392
 theorem rows_verified : PairCheck.shiftedRows 1920392 = rows := firstRows _ _ good
@@ -12646,7 +12198,7 @@ end K0481
 namespace K0482
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1527176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1527176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1527176
 theorem rows_verified : PairCheck.shiftedRows 1527176 = rows := firstRows _ _ good
@@ -12655,7 +12207,7 @@ end K0482
 namespace K0483
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1002888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1002888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1002888
 theorem rows_verified : PairCheck.shiftedRows 1002888 = rows := firstRows _ _ good
@@ -12664,7 +12216,7 @@ end K0483
 namespace K0484
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2051464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2051464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2051464
 theorem rows_verified : PairCheck.shiftedRows 2051464 = rows := firstRows _ _ good
@@ -12673,7 +12225,7 @@ end K0484
 namespace K0485
 def exceptional := partners (packedPairs [9390,10057])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1887624 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1887624 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1887624
 theorem rows_verified : PairCheck.shiftedRows 1887624 = rows := firstRows _ _ good
@@ -12682,7 +12234,7 @@ end K0485
 namespace K0486
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1756552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1756552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1756552
 theorem rows_verified : PairCheck.shiftedRows 1756552 = rows := firstRows _ _ good
@@ -12691,7 +12243,7 @@ end K0486
 namespace K0487
 def exceptional := partners (packedPairs [9359])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1494408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1494408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1494408
 theorem rows_verified : PairCheck.shiftedRows 1494408 = rows := firstRows _ _ good
@@ -12700,7 +12252,7 @@ end K0487
 namespace K0488
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 970120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 970120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 970120
 theorem rows_verified : PairCheck.shiftedRows 970120 = rows := firstRows _ _ good
@@ -12709,7 +12261,7 @@ end K0488
 namespace K0489
 def exceptional := partners (packedPairs [9359,13471])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2018696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2018696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2018696
 theorem rows_verified : PairCheck.shiftedRows 2018696 = rows := firstRows _ _ good
@@ -12718,7 +12270,7 @@ end K0489
 namespace K0490
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1691016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1691016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1691016
 theorem rows_verified : PairCheck.shiftedRows 1691016 = rows := firstRows _ _ good
@@ -12727,7 +12279,7 @@ end K0490
 namespace K0491
 def exceptional := partners (packedPairs [9359,13487])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1428872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1428872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1428872
 theorem rows_verified : PairCheck.shiftedRows 1428872 = rows := firstRows _ _ good
@@ -12736,7 +12288,7 @@ end K0491
 namespace K0492
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 904584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 904584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 904584
 theorem rows_verified : PairCheck.shiftedRows 904584 = rows := firstRows _ _ good
@@ -12745,7 +12297,7 @@ end K0492
 namespace K0493
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1953160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1953160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1953160
 theorem rows_verified : PairCheck.shiftedRows 1953160 = rows := firstRows _ _ good
@@ -12754,7 +12306,7 @@ end K0493
 namespace K0494
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1297800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1297800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1297800
 theorem rows_verified : PairCheck.shiftedRows 1297800 = rows := firstRows _ _ good
@@ -12763,7 +12315,7 @@ end K0494
 namespace K0495
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1822088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1822088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1822088
 theorem rows_verified : PairCheck.shiftedRows 1822088 = rows := firstRows _ _ good
@@ -12772,7 +12324,7 @@ end K0495
 namespace K0496
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 511368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 511368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 511368
 theorem rows_verified : PairCheck.shiftedRows 511368 = rows := firstRows _ _ good
@@ -12781,7 +12333,7 @@ end K0496
 namespace K0497
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1559944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1559944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1559944
 theorem rows_verified : PairCheck.shiftedRows 1559944 = rows := firstRows _ _ good
@@ -12790,7 +12342,7 @@ end K0497
 namespace K0498
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1035656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1035656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1035656
 theorem rows_verified : PairCheck.shiftedRows 1035656 = rows := firstRows _ _ good
@@ -12799,7 +12351,7 @@ end K0498
 namespace K0499
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2084232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2084232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2084232
 theorem rows_verified : PairCheck.shiftedRows 2084232 = rows := firstRows _ _ good
@@ -12808,7 +12360,7 @@ end K0499
 namespace K0500
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 830856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 830856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 830856
 theorem rows_verified : PairCheck.shiftedRows 830856 = rows := firstRows _ _ good
@@ -12817,7 +12369,7 @@ end K0500
 namespace K0501
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 699784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 699784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 699784
 theorem rows_verified : PairCheck.shiftedRows 699784 = rows := firstRows _ _ good
@@ -12826,7 +12378,7 @@ end K0501
 namespace K0502
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1486216 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1486216 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1486216
 theorem rows_verified : PairCheck.shiftedRows 1486216 = rows := firstRows _ _ good
@@ -12835,7 +12387,7 @@ end K0502
 namespace K0503
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 961928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 961928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 961928
 theorem rows_verified : PairCheck.shiftedRows 961928 = rows := firstRows _ _ good
@@ -12844,7 +12396,7 @@ end K0503
 namespace K0504
 def exceptional := partners (packedPairs [5263,13501,13519])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2010504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2010504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2010504
 theorem rows_verified : PairCheck.shiftedRows 2010504 = rows := firstRows _ _ good
@@ -12853,7 +12405,7 @@ end K0504
 namespace K0505
 def exceptional := partners (packedPairs [10511,13906])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 634248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 634248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 634248
 theorem rows_verified : PairCheck.shiftedRows 634248 = rows := firstRows _ _ good
@@ -12862,7 +12414,7 @@ end K0505
 namespace K0506
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1420680 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1420680 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1420680
 theorem rows_verified : PairCheck.shiftedRows 1420680 = rows := firstRows _ _ good
@@ -12871,7 +12423,7 @@ end K0506
 namespace K0507
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896392
 theorem rows_verified : PairCheck.shiftedRows 896392 = rows := firstRows _ _ good
@@ -12880,7 +12432,7 @@ end K0507
 namespace K0508
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1944968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1944968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1944968
 theorem rows_verified : PairCheck.shiftedRows 1944968 = rows := firstRows _ _ good
@@ -12889,7 +12441,7 @@ end K0508
 namespace K0509
 def exceptional := partners (packedPairs [5277,7721])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 241032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 241032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 241032
 theorem rows_verified : PairCheck.shiftedRows 241032 = rows := firstRows _ _ good
@@ -12898,7 +12450,7 @@ end K0509
 namespace K0510
 def exceptional := partners (packedPairs [11069])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765320
 theorem rows_verified : PairCheck.shiftedRows 765320 = rows := firstRows _ _ good
@@ -12907,7 +12459,7 @@ end K0510
 namespace K0511
 def exceptional := partners (packedPairs [13471])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1813896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1813896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1813896
 theorem rows_verified : PairCheck.shiftedRows 1813896 = rows := firstRows _ _ good
@@ -12916,7 +12468,7 @@ end K0511
 namespace K0512
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 503176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 503176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 503176
 theorem rows_verified : PairCheck.shiftedRows 503176 = rows := firstRows _ _ good
@@ -12925,7 +12477,7 @@ end K0512
 namespace K0513
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1551752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1551752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1551752
 theorem rows_verified : PairCheck.shiftedRows 1551752 = rows := firstRows _ _ good
@@ -12934,7 +12486,7 @@ end K0513
 namespace K0514
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027464
 theorem rows_verified : PairCheck.shiftedRows 1027464 = rows := firstRows _ _ good
@@ -12943,7 +12495,7 @@ end K0514
 namespace K0515
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076040
 theorem rows_verified : PairCheck.shiftedRows 2076040 = rows := firstRows _ _ good
@@ -12952,7 +12504,7 @@ end K0515
 namespace K0516
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2026888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2026888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2026888
 theorem rows_verified : PairCheck.shiftedRows 2026888 = rows := firstRows _ _ good
@@ -12961,7 +12513,7 @@ end K0516
 namespace K0517
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961352
 theorem rows_verified : PairCheck.shiftedRows 1961352 = rows := firstRows _ _ good
@@ -12970,7 +12522,7 @@ end K0517
 namespace K0518
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 519560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 519560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 519560
 theorem rows_verified : PairCheck.shiftedRows 519560 = rows := firstRows _ _ good
@@ -12979,7 +12531,7 @@ end K0518
 namespace K0519
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1568136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1568136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1568136
 theorem rows_verified : PairCheck.shiftedRows 1568136 = rows := firstRows _ _ good
@@ -12988,7 +12540,7 @@ end K0519
 namespace K0520
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043848
 theorem rows_verified : PairCheck.shiftedRows 1043848 = rows := firstRows _ _ good
@@ -12997,7 +12549,7 @@ end K0520
 namespace K0521
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092424
 theorem rows_verified : PairCheck.shiftedRows 2092424 = rows := firstRows _ _ good
@@ -13006,7 +12558,7 @@ end K0521
 namespace K0522
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 728456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 728456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 728456
 theorem rows_verified : PairCheck.shiftedRows 728456 = rows := firstRows _ _ good
@@ -13015,7 +12567,7 @@ end K0522
 namespace K0523
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 466312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 466312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 466312
 theorem rows_verified : PairCheck.shiftedRows 466312 = rows := firstRows _ _ good
@@ -13024,7 +12576,7 @@ end K0523
 namespace K0524
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1514888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1514888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1514888
 theorem rows_verified : PairCheck.shiftedRows 1514888 = rows := firstRows _ _ good
@@ -13033,7 +12585,7 @@ end K0524
 namespace K0525
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990600
 theorem rows_verified : PairCheck.shiftedRows 990600 = rows := firstRows _ _ good
@@ -13042,7 +12594,7 @@ end K0525
 namespace K0526
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2039176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2039176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2039176
 theorem rows_verified : PairCheck.shiftedRows 2039176 = rows := firstRows _ _ good
@@ -13051,7 +12603,7 @@ end K0526
 namespace K0527
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 826760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 826760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 826760
 theorem rows_verified : PairCheck.shiftedRows 826760 = rows := firstRows _ _ good
@@ -13060,7 +12612,7 @@ end K0527
 namespace K0528
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 630152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 630152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 630152
 theorem rows_verified : PairCheck.shiftedRows 630152 = rows := firstRows _ _ good
@@ -13069,7 +12621,7 @@ end K0528
 namespace K0529
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416584
 theorem rows_verified : PairCheck.shiftedRows 1416584 = rows := firstRows _ _ good
@@ -13078,7 +12630,7 @@ end K0529
 namespace K0530
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892296
 theorem rows_verified : PairCheck.shiftedRows 892296 = rows := firstRows _ _ good
@@ -13087,7 +12639,7 @@ end K0530
 namespace K0531
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940872
 theorem rows_verified : PairCheck.shiftedRows 1940872 = rows := firstRows _ _ good
@@ -13096,7 +12648,7 @@ end K0531
 namespace K0532
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 236936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 236936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 236936
 theorem rows_verified : PairCheck.shiftedRows 236936 = rows := firstRows _ _ good
@@ -13105,7 +12657,7 @@ end K0532
 namespace K0533
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285512
 theorem rows_verified : PairCheck.shiftedRows 1285512 = rows := firstRows _ _ good
@@ -13114,7 +12666,7 @@ end K0533
 namespace K0534
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761224
 theorem rows_verified : PairCheck.shiftedRows 761224 = rows := firstRows _ _ good
@@ -13123,7 +12675,7 @@ end K0534
 namespace K0535
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809800
 theorem rows_verified : PairCheck.shiftedRows 1809800 = rows := firstRows _ _ good
@@ -13132,7 +12684,7 @@ end K0535
 namespace K0536
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499080
 theorem rows_verified : PairCheck.shiftedRows 499080 = rows := firstRows _ _ good
@@ -13141,7 +12693,7 @@ end K0536
 namespace K0537
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547656
 theorem rows_verified : PairCheck.shiftedRows 1547656 = rows := firstRows _ _ good
@@ -13150,7 +12702,7 @@ end K0537
 namespace K0538
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023368
 theorem rows_verified : PairCheck.shiftedRows 1023368 = rows := firstRows _ _ good
@@ -13159,7 +12711,7 @@ end K0538
 namespace K0539
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071944
 theorem rows_verified : PairCheck.shiftedRows 2071944 = rows := firstRows _ _ good
@@ -13168,7 +12720,7 @@ end K0539
 namespace K0540
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2055560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2055560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2055560
 theorem rows_verified : PairCheck.shiftedRows 2055560 = rows := firstRows _ _ good
@@ -13177,7 +12729,7 @@ end K0540
 namespace K0541
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957256
 theorem rows_verified : PairCheck.shiftedRows 1957256 = rows := firstRows _ _ good
@@ -13186,7 +12738,7 @@ end K0541
 namespace K0542
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826184
 theorem rows_verified : PairCheck.shiftedRows 1826184 = rows := firstRows _ _ good
@@ -13195,7 +12747,7 @@ end K0542
 namespace K0543
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 515464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 515464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 515464
 theorem rows_verified : PairCheck.shiftedRows 515464 = rows := firstRows _ _ good
@@ -13204,7 +12756,7 @@ end K0543
 namespace K0544
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1564040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1564040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1564040
 theorem rows_verified : PairCheck.shiftedRows 1564040 = rows := firstRows _ _ good
@@ -13213,7 +12765,7 @@ end K0544
 namespace K0545
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039752
 theorem rows_verified : PairCheck.shiftedRows 1039752 = rows := firstRows _ _ good
@@ -13222,7 +12774,7 @@ end K0545
 namespace K0546
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088328
 theorem rows_verified : PairCheck.shiftedRows 2088328 = rows := firstRows _ _ good
@@ -13231,7 +12783,7 @@ end K0546
 namespace K0547
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507272
 theorem rows_verified : PairCheck.shiftedRows 507272 = rows := firstRows _ _ good
@@ -13240,7 +12792,7 @@ end K0547
 namespace K0548
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555848
 theorem rows_verified : PairCheck.shiftedRows 1555848 = rows := firstRows _ _ good
@@ -13249,7 +12801,7 @@ end K0548
 namespace K0549
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031560
 theorem rows_verified : PairCheck.shiftedRows 1031560 = rows := firstRows _ _ good
@@ -13258,7 +12810,7 @@ end K0549
 namespace K0550
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080136
 theorem rows_verified : PairCheck.shiftedRows 2080136 = rows := firstRows _ _ good
@@ -13267,7 +12819,7 @@ end K0550
 namespace K0551
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047944
 theorem rows_verified : PairCheck.shiftedRows 1047944 = rows := firstRows _ _ good
@@ -13276,7 +12828,7 @@ end K0551
 namespace K0552
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096520
 theorem rows_verified : PairCheck.shiftedRows 2096520 = rows := firstRows _ _ good
@@ -13285,7 +12837,7 @@ end K0552
 namespace K0553
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 203336 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 203336 exceptional := goodCertificate.checked
 abbrev rows := fastRows 203336
 theorem rows_verified : PairCheck.shiftedRows 203336 = rows := firstRows _ _ good
@@ -13294,7 +12846,7 @@ end K0553
 namespace K0554
 def exceptional := partners (packedPairs [3215,3223,3865])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1251912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1251912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1251912
 theorem rows_verified : PairCheck.shiftedRows 1251912 = rows := firstRows _ _ good
@@ -13303,7 +12855,7 @@ end K0554
 namespace K0555
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1350216 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1350216 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1350216
 theorem rows_verified : PairCheck.shiftedRows 1350216 = rows := firstRows _ _ good
@@ -13312,7 +12864,7 @@ end K0555
 namespace K0556
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 825928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 825928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 825928
 theorem rows_verified : PairCheck.shiftedRows 825928 = rows := firstRows _ _ good
@@ -13321,7 +12873,7 @@ end K0556
 namespace K0557
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1874504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1874504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1874504
 theorem rows_verified : PairCheck.shiftedRows 1874504 = rows := firstRows _ _ good
@@ -13330,7 +12882,7 @@ end K0557
 namespace K0558
 def exceptional := partners (packedPairs [1801,2190,2825,2833,3215,3223,3865,4366,4374,7705,10009,11033,11423,11454,11801,12121,12364,12372,12559,12567,12589,12597,12602,12622,12630,12636,12830,13118,13150])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1153608 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1153608 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1153608
 theorem rows_verified : PairCheck.shiftedRows 1153608 = rows := firstRows _ _ good
@@ -13339,7 +12891,7 @@ end K0558
 namespace K0559
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 367176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 367176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 367176
 theorem rows_verified : PairCheck.shiftedRows 367176 = rows := firstRows _ _ good
@@ -13348,7 +12900,7 @@ end K0559
 namespace K0560
 def exceptional := partners (packedPairs [3215,6809,7705,11033,12567,12574,12597,12604])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1415752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1415752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1415752
 theorem rows_verified : PairCheck.shiftedRows 1415752 = rows := firstRows _ _ good
@@ -13357,7 +12909,7 @@ end K0560
 namespace K0561
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891464
 theorem rows_verified : PairCheck.shiftedRows 891464 = rows := firstRows _ _ good
@@ -13366,7 +12918,7 @@ end K0561
 namespace K0562
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940040
 theorem rows_verified : PairCheck.shiftedRows 1940040 = rows := firstRows _ _ good
@@ -13375,7 +12927,7 @@ end K0562
 namespace K0563
 def exceptional := partners (packedPairs [3865,12590,12598,12846,12854,15718,15974])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1284680 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1284680 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1284680
 theorem rows_verified : PairCheck.shiftedRows 1284680 = rows := firstRows _ _ good
@@ -13384,7 +12936,7 @@ end K0563
 namespace K0564
 def exceptional := partners (packedPairs [3223,3865])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498248
 theorem rows_verified : PairCheck.shiftedRows 498248 = rows := firstRows _ _ good
@@ -13393,7 +12945,7 @@ end K0564
 namespace K0565
 def exceptional := partners (packedPairs [11423,11447,11454,12567,12574,12823,12830,13111,13118])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1546824 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1546824 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1546824
 theorem rows_verified : PairCheck.shiftedRows 1546824 = rows := firstRows _ _ good
@@ -13402,7 +12954,7 @@ end K0565
 namespace K0566
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022536
 theorem rows_verified : PairCheck.shiftedRows 1022536 = rows := firstRows _ _ good
@@ -13411,7 +12963,7 @@ end K0566
 namespace K0567
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071112 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071112 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071112
 theorem rows_verified : PairCheck.shiftedRows 2071112 = rows := firstRows _ _ good
@@ -13420,7 +12972,7 @@ end K0567
 namespace K0568
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1893960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1893960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1893960
 theorem rows_verified : PairCheck.shiftedRows 1893960 = rows := firstRows _ _ good
@@ -13429,7 +12981,7 @@ end K0568
 namespace K0569
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1959496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1959496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1959496
 theorem rows_verified : PairCheck.shiftedRows 1959496 = rows := firstRows _ _ good
@@ -13438,7 +12990,7 @@ end K0569
 namespace K0570
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1041992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1041992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1041992
 theorem rows_verified : PairCheck.shiftedRows 1041992 = rows := firstRows _ _ good
@@ -13447,7 +12999,7 @@ end K0570
 namespace K0571
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2090568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2090568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2090568
 theorem rows_verified : PairCheck.shiftedRows 2090568 = rows := firstRows _ _ good
@@ -13456,7 +13008,7 @@ end K0571
 namespace K0572
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2027080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2027080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2027080
 theorem rows_verified : PairCheck.shiftedRows 2027080 = rows := firstRows _ _ good
@@ -13465,7 +13017,7 @@ end K0572
 namespace K0573
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961544
 theorem rows_verified : PairCheck.shiftedRows 1961544 = rows := firstRows _ _ good
@@ -13474,7 +13026,7 @@ end K0573
 namespace K0574
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1044040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1044040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1044040
 theorem rows_verified : PairCheck.shiftedRows 1044040 = rows := firstRows _ _ good
@@ -13483,7 +13035,7 @@ end K0574
 namespace K0575
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092616
 theorem rows_verified : PairCheck.shiftedRows 2092616 = rows := firstRows _ _ good
@@ -13492,7 +13044,7 @@ end K0575
 namespace K0576
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949256
 theorem rows_verified : PairCheck.shiftedRows 1949256 = rows := firstRows _ _ good
@@ -13501,7 +13053,7 @@ end K0576
 namespace K0577
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818184
 theorem rows_verified : PairCheck.shiftedRows 1818184 = rows := firstRows _ _ good
@@ -13510,7 +13062,7 @@ end K0577
 namespace K0578
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1556040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1556040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1556040
 theorem rows_verified : PairCheck.shiftedRows 1556040 = rows := firstRows _ _ good
@@ -13519,7 +13071,7 @@ end K0578
 namespace K0579
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031752
 theorem rows_verified : PairCheck.shiftedRows 1031752 = rows := firstRows _ _ good
@@ -13528,7 +13080,7 @@ end K0579
 namespace K0580
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080328
 theorem rows_verified : PairCheck.shiftedRows 2080328 = rows := firstRows _ _ good
@@ -13537,7 +13089,7 @@ end K0580
 namespace K0581
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1048136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1048136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1048136
 theorem rows_verified : PairCheck.shiftedRows 1048136 = rows := firstRows _ _ good
@@ -13546,7 +13098,7 @@ end K0581
 namespace K0582
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096712
 theorem rows_verified : PairCheck.shiftedRows 2096712 = rows := firstRows _ _ good
@@ -13555,7 +13107,7 @@ end K0582
 namespace K0583
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 633032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 633032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 633032
 theorem rows_verified : PairCheck.shiftedRows 633032 = rows := firstRows _ _ good
@@ -13564,7 +13116,7 @@ end K0583
 namespace K0584
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 370888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 370888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 370888
 theorem rows_verified : PairCheck.shiftedRows 370888 = rows := firstRows _ _ good
@@ -13573,7 +13125,7 @@ end K0584
 namespace K0585
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 895176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 895176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 895176
 theorem rows_verified : PairCheck.shiftedRows 895176 = rows := firstRows _ _ good
@@ -13582,7 +13134,7 @@ end K0585
 namespace K0586
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1943752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1943752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1943752
 theorem rows_verified : PairCheck.shiftedRows 1943752 = rows := firstRows _ _ good
@@ -13591,7 +13143,7 @@ end K0586
 namespace K0587
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 239816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 239816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 239816
 theorem rows_verified : PairCheck.shiftedRows 239816 = rows := firstRows _ _ good
@@ -13600,7 +13152,7 @@ end K0587
 namespace K0588
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 764104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 764104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 764104
 theorem rows_verified : PairCheck.shiftedRows 764104 = rows := firstRows _ _ good
@@ -13609,7 +13161,7 @@ end K0588
 namespace K0589
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 501960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 501960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 501960
 theorem rows_verified : PairCheck.shiftedRows 501960 = rows := firstRows _ _ good
@@ -13618,7 +13170,7 @@ end K0589
 namespace K0590
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1026248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1026248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1026248
 theorem rows_verified : PairCheck.shiftedRows 1026248 = rows := firstRows _ _ good
@@ -13627,7 +13179,7 @@ end K0590
 namespace K0591
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2074824 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2074824 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2074824
 theorem rows_verified : PairCheck.shiftedRows 2074824 = rows := firstRows _ _ good
@@ -13636,7 +13188,7 @@ end K0591
 namespace K0592
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 399560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 399560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 399560
 theorem rows_verified : PairCheck.shiftedRows 399560 = rows := firstRows _ _ good
@@ -13645,7 +13197,7 @@ end K0592
 namespace K0593
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 727240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 727240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 727240
 theorem rows_verified : PairCheck.shiftedRows 727240 = rows := firstRows _ _ good
@@ -13654,7 +13206,7 @@ end K0593
 namespace K0594
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 465096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 465096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 465096
 theorem rows_verified : PairCheck.shiftedRows 465096 = rows := firstRows _ _ good
@@ -13663,7 +13215,7 @@ end K0594
 namespace K0595
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 989384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 989384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 989384
 theorem rows_verified : PairCheck.shiftedRows 989384 = rows := firstRows _ _ good
@@ -13672,7 +13224,7 @@ end K0595
 namespace K0596
 def exceptional := partners (packedPairs [15460])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1218760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1218760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1218760
 theorem rows_verified : PairCheck.shiftedRows 1218760 = rows := firstRows _ _ good
@@ -13681,7 +13233,7 @@ end K0596
 namespace K0597
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 694472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 694472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 694472
 theorem rows_verified : PairCheck.shiftedRows 694472 = rows := firstRows _ _ good
@@ -13690,7 +13242,7 @@ end K0597
 namespace K0598
 def exceptional := partners (packedPairs [9359,9389,9401,10057,11593,15433])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 432328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 432328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 432328
 theorem rows_verified : PairCheck.shiftedRows 432328 = rows := firstRows _ _ good
@@ -13699,7 +13251,7 @@ end K0598
 namespace K0599
 def exceptional := partners (packedPairs [9359,9404,12815,12860])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1480904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1480904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1480904
 theorem rows_verified : PairCheck.shiftedRows 1480904 = rows := firstRows _ _ good
@@ -13708,7 +13260,7 @@ end K0599
 namespace K0600
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 956616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 956616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 956616
 theorem rows_verified : PairCheck.shiftedRows 956616 = rows := firstRows _ _ good
@@ -13717,7 +13269,7 @@ end K0600
 namespace K0601
 def exceptional := partners (packedPairs [11814,12892,13150])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1153224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1153224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1153224
 theorem rows_verified : PairCheck.shiftedRows 1153224 = rows := firstRows _ _ good
@@ -13726,7 +13278,7 @@ end K0601
 namespace K0602
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 628936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 628936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 628936
 theorem rows_verified : PairCheck.shiftedRows 628936 = rows := firstRows _ _ good
@@ -13735,7 +13287,7 @@ end K0602
 namespace K0603
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1677512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1677512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1677512
 theorem rows_verified : PairCheck.shiftedRows 1677512 = rows := firstRows _ _ good
@@ -13744,7 +13296,7 @@ end K0603
 namespace K0604
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 366792 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 366792 exceptional := goodCertificate.checked
 abbrev rows := fastRows 366792
 theorem rows_verified : PairCheck.shiftedRows 366792 = rows := firstRows _ _ good
@@ -13753,7 +13305,7 @@ end K0604
 namespace K0605
 def exceptional := partners (packedPairs [9359,11849])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1415368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1415368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1415368
 theorem rows_verified : PairCheck.shiftedRows 1415368 = rows := firstRows _ _ good
@@ -13762,7 +13314,7 @@ end K0605
 namespace K0606
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891080 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891080 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891080
 theorem rows_verified : PairCheck.shiftedRows 891080 = rows := firstRows _ _ good
@@ -13771,7 +13323,7 @@ end K0606
 namespace K0607
 def exceptional := partners (packedPairs [15974])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 235720 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 235720 exceptional := goodCertificate.checked
 abbrev rows := fastRows 235720
 theorem rows_verified : PairCheck.shiftedRows 235720 = rows := firstRows _ _ good
@@ -13780,7 +13332,7 @@ end K0607
 namespace K0608
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1284296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1284296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1284296
 theorem rows_verified : PairCheck.shiftedRows 1284296 = rows := firstRows _ _ good
@@ -13789,7 +13341,7 @@ end K0608
 namespace K0609
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 760008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 760008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 760008
 theorem rows_verified : PairCheck.shiftedRows 760008 = rows := firstRows _ _ good
@@ -13798,7 +13350,7 @@ end K0609
 namespace K0610
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1808584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1808584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1808584
 theorem rows_verified : PairCheck.shiftedRows 1808584 = rows := firstRows _ _ good
@@ -13807,7 +13359,7 @@ end K0610
 namespace K0611
 def exceptional := partners (packedPairs [9374,11453])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 497864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 497864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 497864
 theorem rows_verified : PairCheck.shiftedRows 497864 = rows := firstRows _ _ good
@@ -13816,7 +13368,7 @@ end K0611
 namespace K0612
 def exceptional := partners (packedPairs [9374])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1546440 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1546440 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1546440
 theorem rows_verified : PairCheck.shiftedRows 1546440 = rows := firstRows _ _ good
@@ -13825,7 +13377,7 @@ end K0612
 namespace K0613
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022152
 theorem rows_verified : PairCheck.shiftedRows 1022152 = rows := firstRows _ _ good
@@ -13834,7 +13386,7 @@ end K0613
 namespace K0614
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2070728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2070728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2070728
 theorem rows_verified : PairCheck.shiftedRows 2070728 = rows := firstRows _ _ good
@@ -13843,7 +13395,7 @@ end K0614
 namespace K0615
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1521864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1521864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1521864
 theorem rows_verified : PairCheck.shiftedRows 1521864 = rows := firstRows _ _ good
@@ -13852,7 +13404,7 @@ end K0615
 namespace K0616
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 702664 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 702664 exceptional := goodCertificate.checked
 abbrev rows := fastRows 702664
 theorem rows_verified : PairCheck.shiftedRows 702664 = rows := firstRows _ _ good
@@ -13861,7 +13413,7 @@ end K0616
 namespace K0617
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1423560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1423560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1423560
 theorem rows_verified : PairCheck.shiftedRows 1423560 = rows := firstRows _ _ good
@@ -13870,7 +13422,7 @@ end K0617
 namespace K0618
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 899272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 899272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 899272
 theorem rows_verified : PairCheck.shiftedRows 899272 = rows := firstRows _ _ good
@@ -13879,7 +13431,7 @@ end K0618
 namespace K0619
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1947848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1947848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1947848
 theorem rows_verified : PairCheck.shiftedRows 1947848 = rows := firstRows _ _ good
@@ -13888,7 +13440,7 @@ end K0619
 namespace K0620
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 243912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 243912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 243912
 theorem rows_verified : PairCheck.shiftedRows 243912 = rows := firstRows _ _ good
@@ -13897,7 +13449,7 @@ end K0620
 namespace K0621
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 768200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 768200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 768200
 theorem rows_verified : PairCheck.shiftedRows 768200 = rows := firstRows _ _ good
@@ -13906,7 +13458,7 @@ end K0621
 namespace K0622
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1816776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1816776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1816776
 theorem rows_verified : PairCheck.shiftedRows 1816776 = rows := firstRows _ _ good
@@ -13915,7 +13467,7 @@ end K0622
 namespace K0623
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 506056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 506056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 506056
 theorem rows_verified : PairCheck.shiftedRows 506056 = rows := firstRows _ _ good
@@ -13924,7 +13476,7 @@ end K0623
 namespace K0624
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1554632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1554632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1554632
 theorem rows_verified : PairCheck.shiftedRows 1554632 = rows := firstRows _ _ good
@@ -13933,7 +13485,7 @@ end K0624
 namespace K0625
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1030344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1030344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1030344
 theorem rows_verified : PairCheck.shiftedRows 1030344 = rows := firstRows _ _ good
@@ -13942,7 +13494,7 @@ end K0625
 namespace K0626
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2078920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2078920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2078920
 theorem rows_verified : PairCheck.shiftedRows 2078920 = rows := firstRows _ _ good
@@ -13951,7 +13503,7 @@ end K0626
 namespace K0627
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1823944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1823944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1823944
 theorem rows_verified : PairCheck.shiftedRows 1823944 = rows := firstRows _ _ good
@@ -13960,7 +13512,7 @@ end K0627
 namespace K0628
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 513224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 513224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 513224
 theorem rows_verified : PairCheck.shiftedRows 513224 = rows := firstRows _ _ good
@@ -13969,7 +13521,7 @@ end K0628
 namespace K0629
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1037512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1037512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1037512
 theorem rows_verified : PairCheck.shiftedRows 1037512 = rows := firstRows _ _ good
@@ -13978,7 +13530,7 @@ end K0629
 namespace K0630
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2086088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2086088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2086088
 theorem rows_verified : PairCheck.shiftedRows 2086088 = rows := firstRows _ _ good
@@ -13987,7 +13539,7 @@ end K0630
 namespace K0631
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1985736 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1985736 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1985736
 theorem rows_verified : PairCheck.shiftedRows 1985736 = rows := firstRows _ _ good
@@ -13996,7 +13548,7 @@ end K0631
 namespace K0632
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1920200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1920200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1920200
 theorem rows_verified : PairCheck.shiftedRows 1920200 = rows := firstRows _ _ good
@@ -14005,7 +13557,7 @@ end K0632
 namespace K0633
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1002696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1002696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1002696
 theorem rows_verified : PairCheck.shiftedRows 1002696 = rows := firstRows _ _ good
@@ -14014,7 +13566,7 @@ end K0633
 namespace K0634
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2051272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2051272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2051272
 theorem rows_verified : PairCheck.shiftedRows 2051272 = rows := firstRows _ _ good
@@ -14023,7 +13575,7 @@ end K0634
 namespace K0635
 def exceptional := partners (packedPairs [7730,9138,9404,9415])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1887432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1887432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1887432
 theorem rows_verified : PairCheck.shiftedRows 1887432 = rows := firstRows _ _ good
@@ -14032,7 +13584,7 @@ end K0635
 namespace K0636
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1756360 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1756360 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1756360
 theorem rows_verified : PairCheck.shiftedRows 1756360 = rows := firstRows _ _ good
@@ -14041,7 +13593,7 @@ end K0636
 namespace K0637
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2018504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2018504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2018504
 theorem rows_verified : PairCheck.shiftedRows 2018504 = rows := firstRows _ _ good
@@ -14050,7 +13602,7 @@ end K0637
 namespace K0638
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1690824 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1690824 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1690824
 theorem rows_verified : PairCheck.shiftedRows 1690824 = rows := firstRows _ _ good
@@ -14059,7 +13611,7 @@ end K0638
 namespace K0639
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1952968 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1952968 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1952968
 theorem rows_verified : PairCheck.shiftedRows 1952968 = rows := firstRows _ _ good
@@ -14068,7 +13620,7 @@ end K0639
 namespace K0640
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1821896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1821896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1821896
 theorem rows_verified : PairCheck.shiftedRows 1821896 = rows := firstRows _ _ good
@@ -14077,7 +13629,7 @@ end K0640
 namespace K0641
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1035464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1035464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1035464
 theorem rows_verified : PairCheck.shiftedRows 1035464 = rows := firstRows _ _ good
@@ -14086,7 +13638,7 @@ end K0641
 namespace K0642
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2084040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2084040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2084040
 theorem rows_verified : PairCheck.shiftedRows 2084040 = rows := firstRows _ _ good
@@ -14095,7 +13647,7 @@ end K0642
 namespace K0643
 def exceptional := partners (packedPairs [5263,5278,7721,9129,10511,10526,10556,10567,12969,13010,14889,14930])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 863432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 863432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 863432
 theorem rows_verified : PairCheck.shiftedRows 863432 = rows := firstRows _ _ good
@@ -14104,7 +13656,7 @@ end K0643
 namespace K0644
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 994504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 994504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 994504
 theorem rows_verified : PairCheck.shiftedRows 994504 = rows := firstRows _ _ good
@@ -14113,7 +13665,7 @@ end K0644
 namespace K0645
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1682632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1682632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1682632
 theorem rows_verified : PairCheck.shiftedRows 1682632 = rows := firstRows _ _ good
@@ -14122,7 +13674,7 @@ end K0645
 namespace K0646
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896200
 theorem rows_verified : PairCheck.shiftedRows 896200 = rows := firstRows _ _ good
@@ -14131,7 +13683,7 @@ end K0646
 namespace K0647
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1944776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1944776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1944776
 theorem rows_verified : PairCheck.shiftedRows 1944776 = rows := firstRows _ _ good
@@ -14140,7 +13692,7 @@ end K0647
 namespace K0648
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1289416 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1289416 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1289416
 theorem rows_verified : PairCheck.shiftedRows 1289416 = rows := firstRows _ _ good
@@ -14149,7 +13701,7 @@ end K0648
 namespace K0649
 def exceptional := partners (packedPairs [5278])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1813704 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1813704 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1813704
 theorem rows_verified : PairCheck.shiftedRows 1813704 = rows := firstRows _ _ good
@@ -14158,7 +13710,7 @@ end K0649
 namespace K0650
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1551560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1551560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1551560
 theorem rows_verified : PairCheck.shiftedRows 1551560 = rows := firstRows _ _ good
@@ -14167,7 +13719,7 @@ end K0650
 namespace K0651
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027272
 theorem rows_verified : PairCheck.shiftedRows 1027272 = rows := firstRows _ _ good
@@ -14176,7 +13728,7 @@ end K0651
 namespace K0652
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2075848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2075848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2075848
 theorem rows_verified : PairCheck.shiftedRows 2075848 = rows := firstRows _ _ good
@@ -14185,7 +13737,7 @@ end K0652
 namespace K0653
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961160
 theorem rows_verified : PairCheck.shiftedRows 1961160 = rows := firstRows _ _ good
@@ -14194,7 +13746,7 @@ end K0653
 namespace K0654
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043656
 theorem rows_verified : PairCheck.shiftedRows 1043656 = rows := firstRows _ _ good
@@ -14203,7 +13755,7 @@ end K0654
 namespace K0655
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092232
 theorem rows_verified : PairCheck.shiftedRows 2092232 = rows := firstRows _ _ good
@@ -14212,7 +13764,7 @@ end K0655
 namespace K0656
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990408
 theorem rows_verified : PairCheck.shiftedRows 990408 = rows := firstRows _ _ good
@@ -14221,7 +13773,7 @@ end K0656
 namespace K0657
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 957640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 957640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 957640
 theorem rows_verified : PairCheck.shiftedRows 957640 = rows := firstRows _ _ good
@@ -14230,7 +13782,7 @@ end K0657
 namespace K0658
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1678536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1678536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1678536
 theorem rows_verified : PairCheck.shiftedRows 1678536 = rows := firstRows _ _ good
@@ -14239,7 +13791,7 @@ end K0658
 namespace K0659
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892104
 theorem rows_verified : PairCheck.shiftedRows 892104 = rows := firstRows _ _ good
@@ -14248,7 +13800,7 @@ end K0659
 namespace K0660
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761032
 theorem rows_verified : PairCheck.shiftedRows 761032 = rows := firstRows _ _ good
@@ -14257,7 +13809,7 @@ end K0660
 namespace K0661
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809608 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809608 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809608
 theorem rows_verified : PairCheck.shiftedRows 1809608 = rows := firstRows _ _ good
@@ -14266,7 +13818,7 @@ end K0661
 namespace K0662
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498888
 theorem rows_verified : PairCheck.shiftedRows 498888 = rows := firstRows _ _ good
@@ -14275,7 +13827,7 @@ end K0662
 namespace K0663
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547464
 theorem rows_verified : PairCheck.shiftedRows 1547464 = rows := firstRows _ _ good
@@ -14284,7 +13836,7 @@ end K0663
 namespace K0664
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023176
 theorem rows_verified : PairCheck.shiftedRows 1023176 = rows := firstRows _ _ good
@@ -14293,7 +13845,7 @@ end K0664
 namespace K0665
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071752
 theorem rows_verified : PairCheck.shiftedRows 2071752 = rows := firstRows _ _ good
@@ -14302,7 +13854,7 @@ end K0665
 namespace K0666
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2055368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2055368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2055368
 theorem rows_verified : PairCheck.shiftedRows 2055368 = rows := firstRows _ _ good
@@ -14311,7 +13863,7 @@ end K0666
 namespace K0667
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2022600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2022600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2022600
 theorem rows_verified : PairCheck.shiftedRows 2022600 = rows := firstRows _ _ good
@@ -14320,7 +13872,7 @@ end K0667
 namespace K0668
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957064
 theorem rows_verified : PairCheck.shiftedRows 1957064 = rows := firstRows _ _ good
@@ -14329,7 +13881,7 @@ end K0668
 namespace K0669
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1825992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1825992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1825992
 theorem rows_verified : PairCheck.shiftedRows 1825992 = rows := firstRows _ _ good
@@ -14338,7 +13890,7 @@ end K0669
 namespace K0670
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1563848 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1563848 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1563848
 theorem rows_verified : PairCheck.shiftedRows 1563848 = rows := firstRows _ _ good
@@ -14347,7 +13899,7 @@ end K0670
 namespace K0671
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039560
 theorem rows_verified : PairCheck.shiftedRows 1039560 = rows := firstRows _ _ good
@@ -14356,7 +13908,7 @@ end K0671
 namespace K0672
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088136
 theorem rows_verified : PairCheck.shiftedRows 2088136 = rows := firstRows _ _ good
@@ -14365,7 +13917,7 @@ end K0672
 namespace K0673
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 998600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 998600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 998600
 theorem rows_verified : PairCheck.shiftedRows 998600 = rows := firstRows _ _ good
@@ -14374,7 +13926,7 @@ end K0673
 namespace K0674
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2047176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2047176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2047176
 theorem rows_verified : PairCheck.shiftedRows 2047176 = rows := firstRows _ _ good
@@ -14383,7 +13935,7 @@ end K0674
 namespace K0675
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1948872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1948872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1948872
 theorem rows_verified : PairCheck.shiftedRows 1948872 = rows := firstRows _ _ good
@@ -14392,7 +13944,7 @@ end K0675
 namespace K0676
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555656
 theorem rows_verified : PairCheck.shiftedRows 1555656 = rows := firstRows _ _ good
@@ -14401,7 +13953,7 @@ end K0676
 namespace K0677
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031368 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031368 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031368
 theorem rows_verified : PairCheck.shiftedRows 1031368 = rows := firstRows _ _ good
@@ -14410,7 +13962,7 @@ end K0677
 namespace K0678
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079944
 theorem rows_verified : PairCheck.shiftedRows 2079944 = rows := firstRows _ _ good
@@ -14419,7 +13971,7 @@ end K0678
 namespace K0679
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047752
 theorem rows_verified : PairCheck.shiftedRows 1047752 = rows := firstRows _ _ good
@@ -14428,7 +13980,7 @@ end K0679
 namespace K0680
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096328
 theorem rows_verified : PairCheck.shiftedRows 2096328 = rows := firstRows _ _ good
@@ -14437,7 +13989,7 @@ end K0680
 namespace K0681
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1783496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1783496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1783496
 theorem rows_verified : PairCheck.shiftedRows 1783496 = rows := firstRows _ _ good
@@ -14446,7 +13998,7 @@ end K0681
 namespace K0682
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1881800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1881800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1881800
 theorem rows_verified : PairCheck.shiftedRows 1881800 = rows := firstRows _ _ good
@@ -14455,7 +14007,7 @@ end K0682
 namespace K0683
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 964296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 964296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 964296
 theorem rows_verified : PairCheck.shiftedRows 964296 = rows := firstRows _ _ good
@@ -14464,7 +14016,7 @@ end K0683
 namespace K0684
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1685192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1685192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1685192
 theorem rows_verified : PairCheck.shiftedRows 1685192 = rows := firstRows _ _ good
@@ -14473,7 +14025,7 @@ end K0684
 namespace K0685
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1947336 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1947336 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1947336
 theorem rows_verified : PairCheck.shiftedRows 1947336 = rows := firstRows _ _ good
@@ -14482,7 +14034,7 @@ end K0685
 namespace K0686
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1816264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1816264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1816264
 theorem rows_verified : PairCheck.shiftedRows 1816264 = rows := firstRows _ _ good
@@ -14491,7 +14043,7 @@ end K0686
 namespace K0687
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1029832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1029832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1029832
 theorem rows_verified : PairCheck.shiftedRows 1029832 = rows := firstRows _ _ good
@@ -14500,7 +14052,7 @@ end K0687
 namespace K0688
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2078408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2078408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2078408
 theorem rows_verified : PairCheck.shiftedRows 2078408 = rows := firstRows _ _ good
@@ -14509,7 +14061,7 @@ end K0688
 namespace K0689
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094792 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094792 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094792
 theorem rows_verified : PairCheck.shiftedRows 2094792 = rows := firstRows _ _ good
@@ -14518,7 +14070,7 @@ end K0689
 namespace K0690
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1781448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1781448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1781448
 theorem rows_verified : PairCheck.shiftedRows 1781448 = rows := firstRows _ _ good
@@ -14527,7 +14079,7 @@ end K0690
 namespace K0691
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1879752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1879752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1879752
 theorem rows_verified : PairCheck.shiftedRows 1879752 = rows := firstRows _ _ good
@@ -14536,7 +14088,7 @@ end K0691
 namespace K0692
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2010824 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2010824 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2010824
 theorem rows_verified : PairCheck.shiftedRows 2010824 = rows := firstRows _ _ good
@@ -14545,7 +14097,7 @@ end K0692
 namespace K0693
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1683144 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1683144 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1683144
 theorem rows_verified : PairCheck.shiftedRows 1683144 = rows := firstRows _ _ good
@@ -14554,7 +14106,7 @@ end K0693
 namespace K0694
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896712
 theorem rows_verified : PairCheck.shiftedRows 896712 = rows := firstRows _ _ good
@@ -14563,7 +14115,7 @@ end K0694
 namespace K0695
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1945288 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1945288 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1945288
 theorem rows_verified : PairCheck.shiftedRows 1945288 = rows := firstRows _ _ good
@@ -14572,7 +14124,7 @@ end K0695
 namespace K0696
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1814216 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1814216 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1814216
 theorem rows_verified : PairCheck.shiftedRows 1814216 = rows := firstRows _ _ good
@@ -14581,7 +14133,7 @@ end K0696
 namespace K0697
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027784 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027784 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027784
 theorem rows_verified : PairCheck.shiftedRows 1027784 = rows := firstRows _ _ good
@@ -14590,7 +14142,7 @@ end K0697
 namespace K0698
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076360 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076360 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076360
 theorem rows_verified : PairCheck.shiftedRows 2076360 = rows := firstRows _ _ good
@@ -14599,7 +14151,7 @@ end K0698
 namespace K0699
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2027208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2027208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2027208
 theorem rows_verified : PairCheck.shiftedRows 2027208 = rows := firstRows _ _ good
@@ -14608,7 +14160,7 @@ end K0699
 namespace K0700
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961672
 theorem rows_verified : PairCheck.shiftedRows 1961672 = rows := firstRows _ _ good
@@ -14617,7 +14169,7 @@ end K0700
 namespace K0701
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1044168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1044168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1044168
 theorem rows_verified : PairCheck.shiftedRows 1044168 = rows := firstRows _ _ good
@@ -14626,7 +14178,7 @@ end K0701
 namespace K0702
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092744 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092744 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092744
 theorem rows_verified : PairCheck.shiftedRows 2092744 = rows := firstRows _ _ good
@@ -14635,7 +14187,7 @@ end K0702
 namespace K0703
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1973960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1973960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1973960
 theorem rows_verified : PairCheck.shiftedRows 1973960 = rows := firstRows _ _ good
@@ -14644,7 +14196,7 @@ end K0703
 namespace K0704
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1908424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1908424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1908424
 theorem rows_verified : PairCheck.shiftedRows 1908424 = rows := firstRows _ _ good
@@ -14653,7 +14205,7 @@ end K0704
 namespace K0705
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1777352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1777352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1777352
 theorem rows_verified : PairCheck.shiftedRows 1777352 = rows := firstRows _ _ good
@@ -14662,7 +14214,7 @@ end K0705
 namespace K0706
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1515208 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1515208 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1515208
 theorem rows_verified : PairCheck.shiftedRows 1515208 = rows := firstRows _ _ good
@@ -14671,7 +14223,7 @@ end K0706
 namespace K0707
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990920
 theorem rows_verified : PairCheck.shiftedRows 990920 = rows := firstRows _ _ good
@@ -14680,7 +14232,7 @@ end K0707
 namespace K0708
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2039496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2039496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2039496
 theorem rows_verified : PairCheck.shiftedRows 2039496 = rows := firstRows _ _ good
@@ -14689,7 +14241,7 @@ end K0708
 namespace K0709
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875656
 theorem rows_verified : PairCheck.shiftedRows 1875656 = rows := firstRows _ _ good
@@ -14698,7 +14250,7 @@ end K0709
 namespace K0710
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1744584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1744584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1744584
 theorem rows_verified : PairCheck.shiftedRows 1744584 = rows := firstRows _ _ good
@@ -14707,7 +14259,7 @@ end K0710
 namespace K0711
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1482440 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1482440 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1482440
 theorem rows_verified : PairCheck.shiftedRows 1482440 = rows := firstRows _ _ good
@@ -14716,7 +14268,7 @@ end K0711
 namespace K0712
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 958152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 958152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 958152
 theorem rows_verified : PairCheck.shiftedRows 958152 = rows := firstRows _ _ good
@@ -14725,7 +14277,7 @@ end K0712
 namespace K0713
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2006728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2006728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2006728
 theorem rows_verified : PairCheck.shiftedRows 2006728 = rows := firstRows _ _ good
@@ -14734,7 +14286,7 @@ end K0713
 namespace K0714
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416904 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416904 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416904
 theorem rows_verified : PairCheck.shiftedRows 1416904 = rows := firstRows _ _ good
@@ -14743,7 +14295,7 @@ end K0714
 namespace K0715
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892616 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892616 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892616
 theorem rows_verified : PairCheck.shiftedRows 892616 = rows := firstRows _ _ good
@@ -14752,7 +14304,7 @@ end K0715
 namespace K0716
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1941192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1941192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1941192
 theorem rows_verified : PairCheck.shiftedRows 1941192 = rows := firstRows _ _ good
@@ -14761,7 +14313,7 @@ end K0716
 namespace K0717
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285832
 theorem rows_verified : PairCheck.shiftedRows 1285832 = rows := firstRows _ _ good
@@ -14770,7 +14322,7 @@ end K0717
 namespace K0718
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761544
 theorem rows_verified : PairCheck.shiftedRows 761544 = rows := firstRows _ _ good
@@ -14779,7 +14331,7 @@ end K0718
 namespace K0719
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1810120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1810120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1810120
 theorem rows_verified : PairCheck.shiftedRows 1810120 = rows := firstRows _ _ good
@@ -14788,7 +14340,7 @@ end K0719
 namespace K0720
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547976 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547976 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547976
 theorem rows_verified : PairCheck.shiftedRows 1547976 = rows := firstRows _ _ good
@@ -14797,7 +14349,7 @@ end K0720
 namespace K0721
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023688
 theorem rows_verified : PairCheck.shiftedRows 1023688 = rows := firstRows _ _ good
@@ -14806,7 +14358,7 @@ end K0721
 namespace K0722
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072264
 theorem rows_verified : PairCheck.shiftedRows 2072264 = rows := firstRows _ _ good
@@ -14815,7 +14367,7 @@ end K0722
 namespace K0723
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2014920 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2014920 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2014920
 theorem rows_verified : PairCheck.shiftedRows 2014920 = rows := firstRows _ _ good
@@ -14824,7 +14376,7 @@ end K0723
 namespace K0724
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1556168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1556168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1556168
 theorem rows_verified : PairCheck.shiftedRows 1556168 = rows := firstRows _ _ good
@@ -14833,7 +14385,7 @@ end K0724
 namespace K0725
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031880
 theorem rows_verified : PairCheck.shiftedRows 1031880 = rows := firstRows _ _ good
@@ -14842,7 +14394,7 @@ end K0725
 namespace K0726
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080456
 theorem rows_verified : PairCheck.shiftedRows 2080456 = rows := firstRows _ _ good
@@ -14851,7 +14403,7 @@ end K0726
 namespace K0727
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096840
 theorem rows_verified : PairCheck.shiftedRows 2096840 = rows := firstRows _ _ good
@@ -14860,7 +14412,7 @@ end K0727
 namespace K0728
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1784264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1784264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1784264
 theorem rows_verified : PairCheck.shiftedRows 1784264 = rows := firstRows _ _ good
@@ -14869,7 +14421,7 @@ end K0728
 namespace K0729
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1882568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1882568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1882568
 theorem rows_verified : PairCheck.shiftedRows 1882568 = rows := firstRows _ _ good
@@ -14878,7 +14430,7 @@ end K0729
 namespace K0730
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1685960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1685960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1685960
 theorem rows_verified : PairCheck.shiftedRows 1685960 = rows := firstRows _ _ good
@@ -14887,7 +14439,7 @@ end K0730
 namespace K0731
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1948104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1948104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1948104
 theorem rows_verified : PairCheck.shiftedRows 1948104 = rows := firstRows _ _ good
@@ -14896,7 +14448,7 @@ end K0731
 namespace K0732
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 244168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 244168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 244168
 theorem rows_verified : PairCheck.shiftedRows 244168 = rows := firstRows _ _ good
@@ -14905,7 +14457,7 @@ end K0732
 namespace K0733
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 768456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 768456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 768456
 theorem rows_verified : PairCheck.shiftedRows 768456 = rows := firstRows _ _ good
@@ -14914,7 +14466,7 @@ end K0733
 namespace K0734
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817032
 theorem rows_verified : PairCheck.shiftedRows 1817032 = rows := firstRows _ _ good
@@ -14923,7 +14475,7 @@ end K0734
 namespace K0735
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 506312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 506312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 506312
 theorem rows_verified : PairCheck.shiftedRows 506312 = rows := firstRows _ _ good
@@ -14932,7 +14484,7 @@ end K0735
 namespace K0736
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1030600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1030600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1030600
 theorem rows_verified : PairCheck.shiftedRows 1030600 = rows := firstRows _ _ good
@@ -14941,7 +14493,7 @@ end K0736
 namespace K0737
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079176
 theorem rows_verified : PairCheck.shiftedRows 2079176 = rows := firstRows _ _ good
@@ -14950,7 +14502,7 @@ end K0737
 namespace K0738
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1964488 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1964488 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1964488
 theorem rows_verified : PairCheck.shiftedRows 1964488 = rows := firstRows _ _ good
@@ -14959,7 +14511,7 @@ end K0738
 namespace K0739
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2095560 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2095560 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2095560
 theorem rows_verified : PairCheck.shiftedRows 2095560 = rows := firstRows _ _ good
@@ -14968,7 +14520,7 @@ end K0739
 namespace K0740
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2026952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2026952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2026952
 theorem rows_verified : PairCheck.shiftedRows 2026952 = rows := firstRows _ _ good
@@ -14977,7 +14529,7 @@ end K0740
 namespace K0741
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961416 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961416 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961416
 theorem rows_verified : PairCheck.shiftedRows 1961416 = rows := firstRows _ _ good
@@ -14986,7 +14538,7 @@ end K0741
 namespace K0742
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1568200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1568200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1568200
 theorem rows_verified : PairCheck.shiftedRows 1568200 = rows := firstRows _ _ good
@@ -14995,7 +14547,7 @@ end K0742
 namespace K0743
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043912
 theorem rows_verified : PairCheck.shiftedRows 1043912 = rows := firstRows _ _ good
@@ -15004,7 +14556,7 @@ end K0743
 namespace K0744
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092488 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092488 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092488
 theorem rows_verified : PairCheck.shiftedRows 2092488 = rows := firstRows _ _ good
@@ -15013,7 +14565,7 @@ end K0744
 namespace K0745
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1908168 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1908168 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1908168
 theorem rows_verified : PairCheck.shiftedRows 1908168 = rows := firstRows _ _ good
@@ -15022,7 +14574,7 @@ end K0745
 namespace K0746
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1777096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1777096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1777096
 theorem rows_verified : PairCheck.shiftedRows 1777096 = rows := firstRows _ _ good
@@ -15031,7 +14583,7 @@ end K0746
 namespace K0747
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990664 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990664 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990664
 theorem rows_verified : PairCheck.shiftedRows 990664 = rows := firstRows _ _ good
@@ -15040,7 +14592,7 @@ end K0747
 namespace K0748
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2039240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2039240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2039240
 theorem rows_verified : PairCheck.shiftedRows 2039240 = rows := firstRows _ _ good
@@ -15049,7 +14601,7 @@ end K0748
 namespace K0749
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875400
 theorem rows_verified : PairCheck.shiftedRows 1875400 = rows := firstRows _ _ good
@@ -15058,7 +14610,7 @@ end K0749
 namespace K0750
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1678792 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1678792 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1678792
 theorem rows_verified : PairCheck.shiftedRows 1678792 = rows := firstRows _ _ good
@@ -15067,7 +14619,7 @@ end K0750
 namespace K0751
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940936
 theorem rows_verified : PairCheck.shiftedRows 1940936 = rows := firstRows _ _ good
@@ -15076,7 +14628,7 @@ end K0751
 namespace K0752
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761288 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761288 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761288
 theorem rows_verified : PairCheck.shiftedRows 761288 = rows := firstRows _ _ good
@@ -15085,7 +14637,7 @@ end K0752
 namespace K0753
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809864
 theorem rows_verified : PairCheck.shiftedRows 1809864 = rows := firstRows _ _ good
@@ -15094,7 +14646,7 @@ end K0753
 namespace K0754
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499144 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499144 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499144
 theorem rows_verified : PairCheck.shiftedRows 499144 = rows := firstRows _ _ good
@@ -15103,7 +14655,7 @@ end K0754
 namespace K0755
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023432
 theorem rows_verified : PairCheck.shiftedRows 1023432 = rows := firstRows _ _ good
@@ -15112,7 +14664,7 @@ end K0755
 namespace K0756
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072008
 theorem rows_verified : PairCheck.shiftedRows 2072008 = rows := firstRows _ _ good
@@ -15121,7 +14673,7 @@ end K0756
 namespace K0757
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2055624 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2055624 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2055624
 theorem rows_verified : PairCheck.shiftedRows 2055624 = rows := firstRows _ _ good
@@ -15130,7 +14682,7 @@ end K0757
 namespace K0758
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957320
 theorem rows_verified : PairCheck.shiftedRows 1957320 = rows := firstRows _ _ good
@@ -15139,7 +14691,7 @@ end K0758
 namespace K0759
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826248
 theorem rows_verified : PairCheck.shiftedRows 1826248 = rows := firstRows _ _ good
@@ -15148,7 +14700,7 @@ end K0759
 namespace K0760
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039816
 theorem rows_verified : PairCheck.shiftedRows 1039816 = rows := firstRows _ _ good
@@ -15157,7 +14709,7 @@ end K0760
 namespace K0761
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088392 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088392 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088392
 theorem rows_verified : PairCheck.shiftedRows 2088392 = rows := firstRows _ _ good
@@ -15166,7 +14718,7 @@ end K0761
 namespace K0762
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 998856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 998856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 998856
 theorem rows_verified : PairCheck.shiftedRows 998856 = rows := firstRows _ _ good
@@ -15175,7 +14727,7 @@ end K0762
 namespace K0763
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2047432 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2047432 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2047432
 theorem rows_verified : PairCheck.shiftedRows 2047432 = rows := firstRows _ _ good
@@ -15184,7 +14736,7 @@ end K0763
 namespace K0764
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555912 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555912 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555912
 theorem rows_verified : PairCheck.shiftedRows 1555912 = rows := firstRows _ _ good
@@ -15193,7 +14745,7 @@ end K0764
 namespace K0765
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031624 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031624 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031624
 theorem rows_verified : PairCheck.shiftedRows 1031624 = rows := firstRows _ _ good
@@ -15202,7 +14754,7 @@ end K0765
 namespace K0766
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080200 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080200 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080200
 theorem rows_verified : PairCheck.shiftedRows 2080200 = rows := firstRows _ _ good
@@ -15211,7 +14763,7 @@ end K0766
 namespace K0767
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096584
 theorem rows_verified : PairCheck.shiftedRows 2096584 = rows := firstRows _ _ good
@@ -15220,7 +14772,7 @@ end K0767
 namespace K0768
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949640
 theorem rows_verified : PairCheck.shiftedRows 1949640 = rows := firstRows _ _ good
@@ -15229,7 +14781,7 @@ end K0768
 namespace K0769
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818568
 theorem rows_verified : PairCheck.shiftedRows 1818568 = rows := firstRows _ _ good
@@ -15238,7 +14790,7 @@ end K0769
 namespace K0770
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032136 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032136 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032136
 theorem rows_verified : PairCheck.shiftedRows 1032136 = rows := firstRows _ _ good
@@ -15247,7 +14799,7 @@ end K0770
 namespace K0771
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080712 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080712 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080712
 theorem rows_verified : PairCheck.shiftedRows 2080712 = rows := firstRows _ _ good
@@ -15256,7 +14808,7 @@ end K0771
 namespace K0772
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097096 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097096 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097096
 theorem rows_verified : PairCheck.shiftedRows 2097096 = rows := firstRows _ _ good
@@ -15265,7 +14817,7 @@ end K0772
 namespace K0773
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 989528 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 989528 exceptional := goodCertificate.checked
 abbrev rows := fastRows 989528
 theorem rows_verified : PairCheck.shiftedRows 989528 = rows := firstRows _ _ good
@@ -15274,7 +14826,7 @@ end K0773
 namespace K0774
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 432472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 432472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 432472
 theorem rows_verified : PairCheck.shiftedRows 432472 = rows := firstRows _ _ good
@@ -15283,7 +14835,7 @@ end K0774
 namespace K0775
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 366936 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 366936 exceptional := goodCertificate.checked
 abbrev rows := fastRows 366936
 theorem rows_verified : PairCheck.shiftedRows 366936 = rows := firstRows _ _ good
@@ -15292,7 +14844,7 @@ end K0775
 namespace K0776
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 891224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 891224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 891224
 theorem rows_verified : PairCheck.shiftedRows 891224 = rows := firstRows _ _ good
@@ -15301,7 +14853,7 @@ end K0776
 namespace K0777
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 235864 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 235864 exceptional := goodCertificate.checked
 abbrev rows := fastRows 235864
 theorem rows_verified : PairCheck.shiftedRows 235864 = rows := firstRows _ _ good
@@ -15310,7 +14862,7 @@ end K0777
 namespace K0778
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 498008 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 498008 exceptional := goodCertificate.checked
 abbrev rows := fastRows 498008
 theorem rows_verified : PairCheck.shiftedRows 498008 = rows := firstRows _ _ good
@@ -15319,7 +14871,7 @@ end K0778
 namespace K0779
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1022296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1022296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1022296
 theorem rows_verified : PairCheck.shiftedRows 1022296 = rows := firstRows _ _ good
@@ -15328,7 +14880,7 @@ end K0779
 namespace K0780
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2070872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2070872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2070872
 theorem rows_verified : PairCheck.shiftedRows 2070872 = rows := firstRows _ _ good
@@ -15337,7 +14889,7 @@ end K0780
 namespace K0781
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 997720 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 997720 exceptional := goodCertificate.checked
 abbrev rows := fastRows 997720
 theorem rows_verified : PairCheck.shiftedRows 997720 = rows := firstRows _ _ good
@@ -15346,7 +14898,7 @@ end K0781
 namespace K0782
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1489240 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1489240 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1489240
 theorem rows_verified : PairCheck.shiftedRows 1489240 = rows := firstRows _ _ good
@@ -15355,7 +14907,7 @@ end K0782
 namespace K0783
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 964952 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 964952 exceptional := goodCertificate.checked
 abbrev rows := fastRows 964952
 theorem rows_verified : PairCheck.shiftedRows 964952 = rows := firstRows _ _ good
@@ -15364,7 +14916,7 @@ end K0783
 namespace K0784
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2013528 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2013528 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2013528
 theorem rows_verified : PairCheck.shiftedRows 2013528 = rows := firstRows _ _ good
@@ -15373,7 +14925,7 @@ end K0784
 namespace K0785
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 637272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 637272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 637272
 theorem rows_verified : PairCheck.shiftedRows 637272 = rows := firstRows _ _ good
@@ -15382,7 +14934,7 @@ end K0785
 namespace K0786
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 899416 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 899416 exceptional := goodCertificate.checked
 abbrev rows := fastRows 899416
 theorem rows_verified : PairCheck.shiftedRows 899416 = rows := firstRows _ _ good
@@ -15391,7 +14943,7 @@ end K0786
 namespace K0787
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1947992 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1947992 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1947992
 theorem rows_verified : PairCheck.shiftedRows 1947992 = rows := firstRows _ _ good
@@ -15400,7 +14952,7 @@ end K0787
 namespace K0788
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 244056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 244056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 244056
 theorem rows_verified : PairCheck.shiftedRows 244056 = rows := firstRows _ _ good
@@ -15409,7 +14961,7 @@ end K0788
 namespace K0789
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 768344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 768344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 768344
 theorem rows_verified : PairCheck.shiftedRows 768344 = rows := firstRows _ _ good
@@ -15418,7 +14970,7 @@ end K0789
 namespace K0790
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1554776 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1554776 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1554776
 theorem rows_verified : PairCheck.shiftedRows 1554776 = rows := firstRows _ _ good
@@ -15427,7 +14979,7 @@ end K0790
 namespace K0791
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1030488 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1030488 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1030488
 theorem rows_verified : PairCheck.shiftedRows 1030488 = rows := firstRows _ _ good
@@ -15436,7 +14988,7 @@ end K0791
 namespace K0792
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079064
 theorem rows_verified : PairCheck.shiftedRows 2079064 = rows := firstRows _ _ good
@@ -15445,7 +14997,7 @@ end K0792
 namespace K0793
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1014104 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1014104 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1014104
 theorem rows_verified : PairCheck.shiftedRows 1014104 = rows := firstRows _ _ good
@@ -15454,7 +15006,7 @@ end K0793
 namespace K0794
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2062680 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2062680 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2062680
 theorem rows_verified : PairCheck.shiftedRows 2062680 = rows := firstRows _ _ good
@@ -15463,7 +15015,7 @@ end K0794
 namespace K0795
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 915800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 915800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 915800
 theorem rows_verified : PairCheck.shiftedRows 915800 = rows := firstRows _ _ good
@@ -15472,7 +15024,7 @@ end K0795
 namespace K0796
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1964376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1964376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1964376
 theorem rows_verified : PairCheck.shiftedRows 1964376 = rows := firstRows _ _ good
@@ -15481,7 +15033,7 @@ end K0796
 namespace K0797
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1046872 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1046872 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1046872
 theorem rows_verified : PairCheck.shiftedRows 1046872 = rows := firstRows _ _ good
@@ -15490,7 +15042,7 @@ end K0797
 namespace K0798
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2095448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2095448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2095448
 theorem rows_verified : PairCheck.shiftedRows 2095448 = rows := firstRows _ _ good
@@ -15499,7 +15051,7 @@ end K0798
 namespace K0799
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 996696 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 996696 exceptional := goodCertificate.checked
 abbrev rows := fastRows 996696
 theorem rows_verified : PairCheck.shiftedRows 996696 = rows := firstRows _ _ good
@@ -15508,7 +15060,7 @@ end K0799
 namespace K0800
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1750360 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1750360 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1750360
 theorem rows_verified : PairCheck.shiftedRows 1750360 = rows := firstRows _ _ good
@@ -15517,7 +15069,7 @@ end K0800
 namespace K0801
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2012504 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2012504 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2012504
 theorem rows_verified : PairCheck.shiftedRows 2012504 = rows := firstRows _ _ good
@@ -15526,7 +15078,7 @@ end K0801
 namespace K0802
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1815896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1815896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1815896
 theorem rows_verified : PairCheck.shiftedRows 1815896 = rows := firstRows _ _ good
@@ -15535,7 +15087,7 @@ end K0802
 namespace K0803
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1553752 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1553752 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1553752
 theorem rows_verified : PairCheck.shiftedRows 1553752 = rows := firstRows _ _ good
@@ -15544,7 +15096,7 @@ end K0803
 namespace K0804
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1029464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1029464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1029464
 theorem rows_verified : PairCheck.shiftedRows 1029464 = rows := firstRows _ _ good
@@ -15553,7 +15105,7 @@ end K0804
 namespace K0805
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2078040 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2078040 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2078040
 theorem rows_verified : PairCheck.shiftedRows 2078040 = rows := firstRows _ _ good
@@ -15562,7 +15114,7 @@ end K0805
 namespace K0806
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2026840 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2026840 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2026840
 theorem rows_verified : PairCheck.shiftedRows 2026840 = rows := firstRows _ _ good
@@ -15571,7 +15123,7 @@ end K0806
 namespace K0807
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961304
 theorem rows_verified : PairCheck.shiftedRows 1961304 = rows := firstRows _ _ good
@@ -15580,7 +15132,7 @@ end K0807
 namespace K0808
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043800
 theorem rows_verified : PairCheck.shiftedRows 1043800 = rows := firstRows _ _ good
@@ -15589,7 +15141,7 @@ end K0808
 namespace K0809
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092376 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092376 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092376
 theorem rows_verified : PairCheck.shiftedRows 2092376 = rows := firstRows _ _ good
@@ -15598,7 +15150,7 @@ end K0809
 namespace K0810
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 990552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 990552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 990552
 theorem rows_verified : PairCheck.shiftedRows 990552 = rows := firstRows _ _ good
@@ -15607,7 +15159,7 @@ end K0810
 namespace K0811
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1482072 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1482072 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1482072
 theorem rows_verified : PairCheck.shiftedRows 1482072 = rows := firstRows _ _ good
@@ -15616,7 +15168,7 @@ end K0811
 namespace K0812
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1416536 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1416536 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1416536
 theorem rows_verified : PairCheck.shiftedRows 1416536 = rows := firstRows _ _ good
@@ -15625,7 +15177,7 @@ end K0812
 namespace K0813
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892248
 theorem rows_verified : PairCheck.shiftedRows 892248 = rows := firstRows _ _ good
@@ -15634,7 +15186,7 @@ end K0813
 namespace K0814
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285464 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285464 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285464
 theorem rows_verified : PairCheck.shiftedRows 1285464 = rows := firstRows _ _ good
@@ -15643,7 +15195,7 @@ end K0814
 namespace K0815
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499032 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499032 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499032
 theorem rows_verified : PairCheck.shiftedRows 499032 = rows := firstRows _ _ good
@@ -15652,7 +15204,7 @@ end K0815
 namespace K0816
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547608 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547608 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547608
 theorem rows_verified : PairCheck.shiftedRows 1547608 = rows := firstRows _ _ good
@@ -15661,7 +15213,7 @@ end K0816
 namespace K0817
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023320
 theorem rows_verified : PairCheck.shiftedRows 1023320 = rows := firstRows _ _ good
@@ -15670,7 +15222,7 @@ end K0817
 namespace K0818
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071896
 theorem rows_verified : PairCheck.shiftedRows 2071896 = rows := firstRows _ _ good
@@ -15679,7 +15231,7 @@ end K0818
 namespace K0819
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2047320 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2047320 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2047320
 theorem rows_verified : PairCheck.shiftedRows 2047320 = rows := firstRows _ _ good
@@ -15688,7 +15240,7 @@ end K0819
 namespace K0820
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2014552 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2014552 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2014552
 theorem rows_verified : PairCheck.shiftedRows 2014552 = rows := firstRows _ _ good
@@ -15697,7 +15249,7 @@ end K0820
 namespace K0821
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949016 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949016 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949016
 theorem rows_verified : PairCheck.shiftedRows 1949016 = rows := firstRows _ _ good
@@ -15706,7 +15258,7 @@ end K0821
 namespace K0822
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817944 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817944 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817944
 theorem rows_verified : PairCheck.shiftedRows 1817944 = rows := firstRows _ _ good
@@ -15715,7 +15267,7 @@ end K0822
 namespace K0823
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555800
 theorem rows_verified : PairCheck.shiftedRows 1555800 = rows := firstRows _ _ good
@@ -15724,7 +15276,7 @@ end K0823
 namespace K0824
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031512
 theorem rows_verified : PairCheck.shiftedRows 1031512 = rows := firstRows _ _ good
@@ -15733,7 +15285,7 @@ end K0824
 namespace K0825
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080088 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080088 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080088
 theorem rows_verified : PairCheck.shiftedRows 2080088 = rows := firstRows _ _ good
@@ -15742,7 +15294,7 @@ end K0825
 namespace K0826
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047896
 theorem rows_verified : PairCheck.shiftedRows 1047896 = rows := firstRows _ _ good
@@ -15751,7 +15303,7 @@ end K0826
 namespace K0827
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096472
 theorem rows_verified : PairCheck.shiftedRows 2096472 = rows := firstRows _ _ good
@@ -15760,7 +15312,7 @@ end K0827
 namespace K0828
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1964888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1964888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1964888
 theorem rows_verified : PairCheck.shiftedRows 1964888 = rows := firstRows _ _ good
@@ -15769,7 +15321,7 @@ end K0828
 namespace K0829
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047384
 theorem rows_verified : PairCheck.shiftedRows 1047384 = rows := firstRows _ _ good
@@ -15778,7 +15330,7 @@ end K0829
 namespace K0830
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2095960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2095960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2095960
 theorem rows_verified : PairCheck.shiftedRows 2095960 = rows := firstRows _ _ good
@@ -15787,7 +15339,7 @@ end K0830
 namespace K0831
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1908568 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1908568 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1908568
 theorem rows_verified : PairCheck.shiftedRows 1908568 = rows := firstRows _ _ good
@@ -15796,7 +15348,7 @@ end K0831
 namespace K0832
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1515352 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1515352 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1515352
 theorem rows_verified : PairCheck.shiftedRows 1515352 = rows := firstRows _ _ good
@@ -15805,7 +15357,7 @@ end K0832
 namespace K0833
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 991064 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 991064 exceptional := goodCertificate.checked
 abbrev rows := fastRows 991064
 theorem rows_verified : PairCheck.shiftedRows 991064 = rows := firstRows _ _ good
@@ -15814,7 +15366,7 @@ end K0833
 namespace K0834
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2039640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2039640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2039640
 theorem rows_verified : PairCheck.shiftedRows 2039640 = rows := firstRows _ _ good
@@ -15823,7 +15375,7 @@ end K0834
 namespace K0835
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1875800 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1875800 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1875800
 theorem rows_verified : PairCheck.shiftedRows 1875800 = rows := firstRows _ _ good
@@ -15832,7 +15384,7 @@ end K0835
 namespace K0836
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1482584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1482584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1482584
 theorem rows_verified : PairCheck.shiftedRows 1482584 = rows := firstRows _ _ good
@@ -15841,7 +15393,7 @@ end K0836
 namespace K0837
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1941336 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1941336 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1941336
 theorem rows_verified : PairCheck.shiftedRows 1941336 = rows := firstRows _ _ good
@@ -15850,7 +15402,7 @@ end K0837
 namespace K0838
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499544
 theorem rows_verified : PairCheck.shiftedRows 499544 = rows := firstRows _ _ good
@@ -15859,7 +15411,7 @@ end K0838
 namespace K0839
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1548120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1548120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1548120
 theorem rows_verified : PairCheck.shiftedRows 1548120 = rows := firstRows _ _ good
@@ -15868,7 +15420,7 @@ end K0839
 namespace K0840
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023832
 theorem rows_verified : PairCheck.shiftedRows 1023832 = rows := firstRows _ _ good
@@ -15877,7 +15429,7 @@ end K0840
 namespace K0841
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072408
 theorem rows_verified : PairCheck.shiftedRows 2072408 = rows := firstRows _ _ good
@@ -15886,7 +15438,7 @@ end K0841
 namespace K0842
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818456 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818456 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818456
 theorem rows_verified : PairCheck.shiftedRows 1818456 = rows := firstRows _ _ good
@@ -15895,7 +15447,7 @@ end K0842
 namespace K0843
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1556312 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1556312 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1556312
 theorem rows_verified : PairCheck.shiftedRows 1556312 = rows := firstRows _ _ good
@@ -15904,7 +15456,7 @@ end K0843
 namespace K0844
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032024
 theorem rows_verified : PairCheck.shiftedRows 1032024 = rows := firstRows _ _ good
@@ -15913,7 +15465,7 @@ end K0844
 namespace K0845
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080600
 theorem rows_verified : PairCheck.shiftedRows 2080600 = rows := firstRows _ _ good
@@ -15922,7 +15474,7 @@ end K0845
 namespace K0846
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096984 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096984 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096984
 theorem rows_verified : PairCheck.shiftedRows 2096984 = rows := firstRows _ _ good
@@ -15931,7 +15483,7 @@ end K0846
 namespace K0847
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 912600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 912600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 912600
 theorem rows_verified : PairCheck.shiftedRows 912600 = rows := firstRows _ _ good
@@ -15940,7 +15492,7 @@ end K0847
 namespace K0848
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961176 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961176 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961176
 theorem rows_verified : PairCheck.shiftedRows 1961176 = rows := firstRows _ _ good
@@ -15949,7 +15501,7 @@ end K0848
 namespace K0849
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043672
 theorem rows_verified : PairCheck.shiftedRows 1043672 = rows := firstRows _ _ good
@@ -15958,7 +15510,7 @@ end K0849
 namespace K0850
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092248
 theorem rows_verified : PairCheck.shiftedRows 2092248 = rows := firstRows _ _ good
@@ -15967,7 +15519,7 @@ end K0850
 namespace K0851
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2014424 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2014424 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2014424
 theorem rows_verified : PairCheck.shiftedRows 2014424 = rows := firstRows _ _ good
@@ -15976,7 +15528,7 @@ end K0851
 namespace K0852
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1948888 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1948888 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1948888
 theorem rows_verified : PairCheck.shiftedRows 1948888 = rows := firstRows _ _ good
@@ -15985,7 +15537,7 @@ end K0852
 namespace K0853
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817816
 theorem rows_verified : PairCheck.shiftedRows 1817816 = rows := firstRows _ _ good
@@ -15994,7 +15546,7 @@ end K0853
 namespace K0854
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555672
 theorem rows_verified : PairCheck.shiftedRows 1555672 = rows := firstRows _ _ good
@@ -16003,7 +15555,7 @@ end K0854
 namespace K0855
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031384 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031384 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031384
 theorem rows_verified : PairCheck.shiftedRows 1031384 = rows := firstRows _ _ good
@@ -16012,7 +15564,7 @@ end K0855
 namespace K0856
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079960
 theorem rows_verified : PairCheck.shiftedRows 2079960 = rows := firstRows _ _ good
@@ -16021,7 +15573,7 @@ end K0856
 namespace K0857
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047768 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047768 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047768
 theorem rows_verified : PairCheck.shiftedRows 1047768 = rows := firstRows _ _ good
@@ -16030,7 +15582,7 @@ end K0857
 namespace K0858
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096344 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096344 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096344
 theorem rows_verified : PairCheck.shiftedRows 2096344 = rows := firstRows _ _ good
@@ -16039,7 +15591,7 @@ end K0858
 namespace K0859
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2029272 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2029272 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2029272
 theorem rows_verified : PairCheck.shiftedRows 2029272 = rows := firstRows _ _ good
@@ -16048,7 +15600,7 @@ end K0859
 namespace K0860
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1570520 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1570520 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1570520
 theorem rows_verified : PairCheck.shiftedRows 1570520 = rows := firstRows _ _ good
@@ -16057,7 +15609,7 @@ end K0860
 namespace K0861
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1046232 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1046232 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1046232
 theorem rows_verified : PairCheck.shiftedRows 1046232 = rows := firstRows _ _ good
@@ -16066,7 +15618,7 @@ end K0861
 namespace K0862
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094808
 theorem rows_verified : PairCheck.shiftedRows 2094808 = rows := firstRows _ _ good
@@ -16075,7 +15627,7 @@ end K0862
 namespace K0863
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2027224 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2027224 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2027224
 theorem rows_verified : PairCheck.shiftedRows 2027224 = rows := firstRows _ _ good
@@ -16084,7 +15636,7 @@ end K0863
 namespace K0864
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961688 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961688 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961688
 theorem rows_verified : PairCheck.shiftedRows 1961688 = rows := firstRows _ _ good
@@ -16093,7 +15645,7 @@ end K0864
 namespace K0865
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1044184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1044184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1044184
 theorem rows_verified : PairCheck.shiftedRows 1044184 = rows := firstRows _ _ good
@@ -16102,7 +15654,7 @@ end K0865
 namespace K0866
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092760
 theorem rows_verified : PairCheck.shiftedRows 2092760 = rows := firstRows _ _ good
@@ -16111,7 +15663,7 @@ end K0866
 namespace K0867
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818328 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818328 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818328
 theorem rows_verified : PairCheck.shiftedRows 1818328 = rows := firstRows _ _ good
@@ -16120,7 +15672,7 @@ end K0867
 namespace K0868
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1556184 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1556184 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1556184
 theorem rows_verified : PairCheck.shiftedRows 1556184 = rows := firstRows _ _ good
@@ -16129,7 +15681,7 @@ end K0868
 namespace K0869
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031896 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031896 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031896
 theorem rows_verified : PairCheck.shiftedRows 1031896 = rows := firstRows _ _ good
@@ -16138,7 +15690,7 @@ end K0869
 namespace K0870
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080472
 theorem rows_verified : PairCheck.shiftedRows 2080472 = rows := firstRows _ _ good
@@ -16147,7 +15699,7 @@ end K0870
 namespace K0871
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096856 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096856 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096856
 theorem rows_verified : PairCheck.shiftedRows 2096856 = rows := firstRows _ _ good
@@ -16156,7 +15708,7 @@ end K0871
 namespace K0872
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1977816 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1977816 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1977816
 theorem rows_verified : PairCheck.shiftedRows 1977816 = rows := firstRows _ _ good
@@ -16165,7 +15717,7 @@ end K0872
 namespace K0873
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1879512 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1879512 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1879512
 theorem rows_verified : PairCheck.shiftedRows 1879512 = rows := firstRows _ _ good
@@ -16174,7 +15726,7 @@ end K0873
 namespace K0874
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1486296 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1486296 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1486296
 theorem rows_verified : PairCheck.shiftedRows 1486296 = rows := firstRows _ _ good
@@ -16183,7 +15735,7 @@ end K0874
 namespace K0875
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2010584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2010584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2010584
 theorem rows_verified : PairCheck.shiftedRows 2010584 = rows := firstRows _ _ good
@@ -16192,7 +15744,7 @@ end K0875
 namespace K0876
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1420760 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1420760 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1420760
 theorem rows_verified : PairCheck.shiftedRows 1420760 = rows := firstRows _ _ good
@@ -16201,7 +15753,7 @@ end K0876
 namespace K0877
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896472 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896472 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896472
 theorem rows_verified : PairCheck.shiftedRows 896472 = rows := firstRows _ _ good
@@ -16210,7 +15762,7 @@ end K0877
 namespace K0878
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1945048 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1945048 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1945048
 theorem rows_verified : PairCheck.shiftedRows 1945048 = rows := firstRows _ _ good
@@ -16219,7 +15771,7 @@ end K0878
 namespace K0879
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765400 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765400 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765400
 theorem rows_verified : PairCheck.shiftedRows 765400 = rows := firstRows _ _ good
@@ -16228,7 +15780,7 @@ end K0879
 namespace K0880
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 503256 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 503256 exceptional := goodCertificate.checked
 abbrev rows := fastRows 503256
 theorem rows_verified : PairCheck.shiftedRows 503256 = rows := firstRows _ _ good
@@ -16237,7 +15789,7 @@ end K0880
 namespace K0881
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1551832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1551832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1551832
 theorem rows_verified : PairCheck.shiftedRows 1551832 = rows := firstRows _ _ good
@@ -16246,7 +15798,7 @@ end K0881
 namespace K0882
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027544 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027544 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027544
 theorem rows_verified : PairCheck.shiftedRows 1027544 = rows := firstRows _ _ good
@@ -16255,7 +15807,7 @@ end K0882
 namespace K0883
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076120 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076120 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076120
 theorem rows_verified : PairCheck.shiftedRows 2076120 = rows := firstRows _ _ good
@@ -16264,7 +15816,7 @@ end K0883
 namespace K0884
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1678808 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1678808 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1678808
 theorem rows_verified : PairCheck.shiftedRows 1678808 = rows := firstRows _ _ good
@@ -16273,7 +15825,7 @@ end K0884
 namespace K0885
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 761304 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 761304 exceptional := goodCertificate.checked
 abbrev rows := fastRows 761304
 theorem rows_verified : PairCheck.shiftedRows 761304 = rows := firstRows _ _ good
@@ -16282,7 +15834,7 @@ end K0885
 namespace K0886
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809880 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809880 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809880
 theorem rows_verified : PairCheck.shiftedRows 1809880 = rows := firstRows _ _ good
@@ -16291,7 +15843,7 @@ end K0886
 namespace K0887
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499160 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499160 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499160
 theorem rows_verified : PairCheck.shiftedRows 499160 = rows := firstRows _ _ good
@@ -16300,7 +15852,7 @@ end K0887
 namespace K0888
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023448 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023448 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023448
 theorem rows_verified : PairCheck.shiftedRows 1023448 = rows := firstRows _ _ good
@@ -16309,7 +15861,7 @@ end K0888
 namespace K0889
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072024 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072024 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072024
 theorem rows_verified : PairCheck.shiftedRows 2072024 = rows := firstRows _ _ good
@@ -16318,7 +15870,7 @@ end K0889
 namespace K0890
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826264 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826264 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826264
 theorem rows_verified : PairCheck.shiftedRows 1826264 = rows := firstRows _ _ good
@@ -16327,7 +15879,7 @@ end K0890
 namespace K0891
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039832 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039832 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039832
 theorem rows_verified : PairCheck.shiftedRows 1039832 = rows := firstRows _ _ good
@@ -16336,7 +15888,7 @@ end K0891
 namespace K0892
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088408
 theorem rows_verified : PairCheck.shiftedRows 2088408 = rows := firstRows _ _ good
@@ -16345,7 +15897,7 @@ end K0892
 namespace K0893
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769496 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769496 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769496
 theorem rows_verified : PairCheck.shiftedRows 769496 = rows := firstRows _ _ good
@@ -16354,7 +15906,7 @@ end K0893
 namespace K0894
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555928 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555928 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555928
 theorem rows_verified : PairCheck.shiftedRows 1555928 = rows := firstRows _ _ good
@@ -16363,7 +15915,7 @@ end K0894
 namespace K0895
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031640 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031640 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031640
 theorem rows_verified : PairCheck.shiftedRows 1031640 = rows := firstRows _ _ good
@@ -16372,7 +15924,7 @@ end K0895
 namespace K0896
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080216 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080216 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080216
 theorem rows_verified : PairCheck.shiftedRows 2080216 = rows := firstRows _ _ good
@@ -16381,7 +15933,7 @@ end K0896
 namespace K0897
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096600 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096600 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096600
 theorem rows_verified : PairCheck.shiftedRows 2096600 = rows := firstRows _ _ good
@@ -16390,7 +15942,7 @@ end K0897
 namespace K0898
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2015192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2015192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2015192
 theorem rows_verified : PairCheck.shiftedRows 2015192 = rows := firstRows _ _ good
@@ -16399,7 +15951,7 @@ end K0898
 namespace K0899
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949656 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949656 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949656
 theorem rows_verified : PairCheck.shiftedRows 1949656 = rows := firstRows _ _ good
@@ -16408,7 +15960,7 @@ end K0899
 namespace K0900
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818584 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818584 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818584
 theorem rows_verified : PairCheck.shiftedRows 1818584 = rows := firstRows _ _ good
@@ -16417,7 +15969,7 @@ end K0900
 namespace K0901
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032152 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032152 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032152
 theorem rows_verified : PairCheck.shiftedRows 1032152 = rows := firstRows _ _ good
@@ -16426,7 +15978,7 @@ end K0901
 namespace K0902
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080728 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080728 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080728
 theorem rows_verified : PairCheck.shiftedRows 2080728 = rows := firstRows _ _ good
@@ -16435,7 +15987,7 @@ end K0902
 namespace K0903
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097112 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097112 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097112
 theorem rows_verified : PairCheck.shiftedRows 2097112 = rows := firstRows _ _ good
@@ -16444,7 +15996,7 @@ end K0903
 namespace K0904
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 892408 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 892408 exceptional := goodCertificate.checked
 abbrev rows := fastRows 892408
 theorem rows_verified : PairCheck.shiftedRows 892408 = rows := firstRows _ _ good
@@ -16453,7 +16005,7 @@ end K0904
 namespace K0905
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 499192 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 499192 exceptional := goodCertificate.checked
 abbrev rows := fastRows 499192
 theorem rows_verified : PairCheck.shiftedRows 499192 = rows := firstRows _ _ good
@@ -16462,7 +16014,7 @@ end K0905
 namespace K0906
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023480 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023480 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023480
 theorem rows_verified : PairCheck.shiftedRows 1023480 = rows := firstRows _ _ good
@@ -16471,7 +16023,7 @@ end K0906
 namespace K0907
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2072056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2072056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2072056
 theorem rows_verified : PairCheck.shiftedRows 2072056 = rows := firstRows _ _ good
@@ -16480,7 +16032,7 @@ end K0907
 namespace K0908
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769528 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769528 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769528
 theorem rows_verified : PairCheck.shiftedRows 769528 = rows := firstRows _ _ good
@@ -16489,7 +16041,7 @@ end K0908
 namespace K0909
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555960 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555960 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555960
 theorem rows_verified : PairCheck.shiftedRows 1555960 = rows := firstRows _ _ good
@@ -16498,7 +16050,7 @@ end K0909
 namespace K0910
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031672 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031672 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031672
 theorem rows_verified : PairCheck.shiftedRows 1031672 = rows := firstRows _ _ good
@@ -16507,7 +16059,7 @@ end K0910
 namespace K0911
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080248 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080248 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080248
 theorem rows_verified : PairCheck.shiftedRows 2080248 = rows := firstRows _ _ good
@@ -16516,7 +16068,7 @@ end K0911
 namespace K0912
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1048056 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1048056 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1048056
 theorem rows_verified : PairCheck.shiftedRows 1048056 = rows := firstRows _ _ good
@@ -16525,7 +16077,7 @@ end K0912
 namespace K0913
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096632 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096632 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096632
 theorem rows_verified : PairCheck.shiftedRows 2096632 = rows := firstRows _ _ good
@@ -16534,7 +16086,7 @@ end K0913
 namespace K0914
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097144 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097144 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097144
 theorem rows_verified : PairCheck.shiftedRows 2097144 = rows := firstRows _ _ good
@@ -16543,7 +16095,7 @@ end K0914
 namespace K0915
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 698706 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 698706 exceptional := goodCertificate.checked
 abbrev rows := fastRows 698706
 theorem rows_verified : PairCheck.shiftedRows 698706 = rows := firstRows _ _ good
@@ -16552,7 +16104,7 @@ end K0915
 namespace K0916
 def exceptional := partners (packedPairs [3477,3861,5781,6549,6933,10911,10935,11733,12117,14037,14805,15189,15417,15420])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 239954 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 239954 exceptional := goodCertificate.checked
 abbrev rows := fastRows 239954
 theorem rows_verified : PairCheck.shiftedRows 239954 = rows := firstRows _ _ good
@@ -16561,7 +16113,7 @@ end K0916
 namespace K0917
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 764242 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 764242 exceptional := goodCertificate.checked
 abbrev rows := fastRows 764242
 theorem rows_verified : PairCheck.shiftedRows 764242 = rows := firstRows _ _ good
@@ -16570,7 +16122,7 @@ end K0917
 namespace K0918
 def exceptional := partners (packedPairs [8883,8886,8889,8892,9523,9526,9529,9532])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 502098 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 502098 exceptional := goodCertificate.checked
 abbrev rows := fastRows 502098
 theorem rows_verified : PairCheck.shiftedRows 502098 = rows := firstRows _ _ good
@@ -16579,7 +16131,7 @@ end K0918
 namespace K0919
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1026386 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1026386 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1026386
 theorem rows_verified : PairCheck.shiftedRows 1026386 = rows := firstRows _ _ good
@@ -16588,7 +16140,7 @@ end K0919
 namespace K0920
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2074962 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2074962 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2074962
 theorem rows_verified : PairCheck.shiftedRows 2074962 = rows := firstRows _ _ good
@@ -16597,7 +16149,7 @@ end K0920
 namespace K0921
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1758546 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1758546 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1758546
 theorem rows_verified : PairCheck.shiftedRows 1758546 = rows := firstRows _ _ good
@@ -16606,7 +16158,7 @@ end K0921
 namespace K0922
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 775506 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 775506 exceptional := goodCertificate.checked
 abbrev rows := fastRows 775506
 theorem rows_verified : PairCheck.shiftedRows 775506 = rows := firstRows _ _ good
@@ -16615,7 +16167,7 @@ end K0922
 namespace K0923
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1824082 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1824082 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1824082
 theorem rows_verified : PairCheck.shiftedRows 1824082 = rows := firstRows _ _ good
@@ -16624,7 +16176,7 @@ end K0923
 namespace K0924
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1037650 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1037650 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1037650
 theorem rows_verified : PairCheck.shiftedRows 1037650 = rows := firstRows _ _ good
@@ -16633,7 +16185,7 @@ end K0924
 namespace K0925
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2086226 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2086226 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2086226
 theorem rows_verified : PairCheck.shiftedRows 2086226 = rows := firstRows _ _ good
@@ -16642,7 +16194,7 @@ end K0925
 namespace K0926
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 470354 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 470354 exceptional := goodCertificate.checked
 abbrev rows := fastRows 470354
 theorem rows_verified : PairCheck.shiftedRows 470354 = rows := firstRows _ _ good
@@ -16651,7 +16203,7 @@ end K0926
 namespace K0927
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 994642 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 994642 exceptional := goodCertificate.checked
 abbrev rows := fastRows 994642
 theorem rows_verified : PairCheck.shiftedRows 994642 = rows := firstRows _ _ good
@@ -16660,7 +16212,7 @@ end K0927
 namespace K0928
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1420626 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1420626 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1420626
 theorem rows_verified : PairCheck.shiftedRows 1420626 = rows := firstRows _ _ good
@@ -16669,7 +16221,7 @@ end K0928
 namespace K0929
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1289554 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1289554 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1289554
 theorem rows_verified : PairCheck.shiftedRows 1289554 = rows := firstRows _ _ good
@@ -16678,7 +16230,7 @@ end K0929
 namespace K0930
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765266 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765266 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765266
 theorem rows_verified : PairCheck.shiftedRows 765266 = rows := firstRows _ _ good
@@ -16687,7 +16239,7 @@ end K0930
 namespace K0931
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 503122 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 503122 exceptional := goodCertificate.checked
 abbrev rows := fastRows 503122
 theorem rows_verified : PairCheck.shiftedRows 503122 = rows := firstRows _ _ good
@@ -16696,7 +16248,7 @@ end K0931
 namespace K0932
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1551698 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1551698 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1551698
 theorem rows_verified : PairCheck.shiftedRows 1551698 = rows := firstRows _ _ good
@@ -16705,7 +16257,7 @@ end K0932
 namespace K0933
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027410 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027410 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027410
 theorem rows_verified : PairCheck.shiftedRows 1027410 = rows := firstRows _ _ good
@@ -16714,7 +16266,7 @@ end K0933
 namespace K0934
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2075986 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2075986 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2075986
 theorem rows_verified : PairCheck.shiftedRows 2075986 = rows := firstRows _ _ good
@@ -16723,7 +16275,7 @@ end K0934
 namespace K0935
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1482066 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1482066 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1482066
 theorem rows_verified : PairCheck.shiftedRows 1482066 = rows := firstRows _ _ good
@@ -16732,7 +16284,7 @@ end K0935
 namespace K0936
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 957778 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 957778 exceptional := goodCertificate.checked
 abbrev rows := fastRows 957778
 theorem rows_verified : PairCheck.shiftedRows 957778 = rows := firstRows _ _ good
@@ -16741,7 +16293,7 @@ end K0936
 namespace K0937
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2006354 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2006354 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2006354
 theorem rows_verified : PairCheck.shiftedRows 2006354 = rows := firstRows _ _ good
@@ -16750,7 +16302,7 @@ end K0937
 namespace K0938
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1940818 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1940818 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1940818
 theorem rows_verified : PairCheck.shiftedRows 1940818 = rows := firstRows _ _ good
@@ -16759,7 +16311,7 @@ end K0938
 namespace K0939
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1285458 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1285458 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1285458
 theorem rows_verified : PairCheck.shiftedRows 1285458 = rows := firstRows _ _ good
@@ -16768,7 +16320,7 @@ end K0939
 namespace K0940
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1809746 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1809746 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1809746
 theorem rows_verified : PairCheck.shiftedRows 1809746 = rows := firstRows _ _ good
@@ -16777,7 +16329,7 @@ end K0940
 namespace K0941
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1547602 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1547602 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1547602
 theorem rows_verified : PairCheck.shiftedRows 1547602 = rows := firstRows _ _ good
@@ -16786,7 +16338,7 @@ end K0941
 namespace K0942
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1023314 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1023314 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1023314
 theorem rows_verified : PairCheck.shiftedRows 1023314 = rows := firstRows _ _ good
@@ -16795,7 +16347,7 @@ end K0942
 namespace K0943
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2071890 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2071890 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2071890
 theorem rows_verified : PairCheck.shiftedRows 2071890 = rows := firstRows _ _ good
@@ -16804,7 +16356,7 @@ end K0943
 namespace K0944
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2022738 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2022738 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2022738
 theorem rows_verified : PairCheck.shiftedRows 2022738 = rows := firstRows _ _ good
@@ -16813,7 +16365,7 @@ end K0944
 namespace K0945
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826130 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826130 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826130
 theorem rows_verified : PairCheck.shiftedRows 1826130 = rows := firstRows _ _ good
@@ -16822,7 +16374,7 @@ end K0945
 namespace K0946
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039698 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039698 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039698
 theorem rows_verified : PairCheck.shiftedRows 1039698 = rows := firstRows _ _ good
@@ -16831,7 +16383,7 @@ end K0946
 namespace K0947
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088274 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088274 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088274
 theorem rows_verified : PairCheck.shiftedRows 2088274 = rows := firstRows _ _ good
@@ -16840,7 +16392,7 @@ end K0947
 namespace K0948
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949010 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949010 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949010
 theorem rows_verified : PairCheck.shiftedRows 1949010 = rows := firstRows _ _ good
@@ -16849,7 +16401,7 @@ end K0948
 namespace K0949
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1817938 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1817938 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1817938
 theorem rows_verified : PairCheck.shiftedRows 1817938 = rows := firstRows _ _ good
@@ -16858,7 +16410,7 @@ end K0949
 namespace K0950
 def exceptional := partners (packedPairs [13599])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555794 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555794 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555794
 theorem rows_verified : PairCheck.shiftedRows 1555794 = rows := firstRows _ _ good
@@ -16867,7 +16419,7 @@ end K0950
 namespace K0951
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031506 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031506 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031506
 theorem rows_verified : PairCheck.shiftedRows 1031506 = rows := firstRows _ _ good
@@ -16876,7 +16428,7 @@ end K0951
 namespace K0952
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080082 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080082 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080082
 theorem rows_verified : PairCheck.shiftedRows 2080082 = rows := firstRows _ _ good
@@ -16885,7 +16437,7 @@ end K0952
 namespace K0953
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047890 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047890 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047890
 theorem rows_verified : PairCheck.shiftedRows 1047890 = rows := firstRows _ _ good
@@ -16894,7 +16446,7 @@ end K0953
 namespace K0954
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096466 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096466 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096466
 theorem rows_verified : PairCheck.shiftedRows 2096466 = rows := firstRows _ _ good
@@ -16903,7 +16455,7 @@ end K0954
 namespace K0955
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1914322 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1914322 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1914322
 theorem rows_verified : PairCheck.shiftedRows 1914322 = rows := firstRows _ _ good
@@ -16912,7 +16464,7 @@ end K0955
 namespace K0956
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1750482 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1750482 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1750482
 theorem rows_verified : PairCheck.shiftedRows 1750482 = rows := firstRows _ _ good
@@ -16921,7 +16473,7 @@ end K0956
 namespace K0957
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1684946 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1684946 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1684946
 theorem rows_verified : PairCheck.shiftedRows 1684946 = rows := firstRows _ _ good
@@ -16930,7 +16482,7 @@ end K0957
 namespace K0958
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 898514 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 898514 exceptional := goodCertificate.checked
 abbrev rows := fastRows 898514
 theorem rows_verified : PairCheck.shiftedRows 898514 = rows := firstRows _ _ good
@@ -16939,7 +16491,7 @@ end K0958
 namespace K0959
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1947090 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1947090 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1947090
 theorem rows_verified : PairCheck.shiftedRows 1947090 = rows := firstRows _ _ good
@@ -16948,7 +16500,7 @@ end K0959
 namespace K0960
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 767442 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 767442 exceptional := goodCertificate.checked
 abbrev rows := fastRows 767442
 theorem rows_verified : PairCheck.shiftedRows 767442 = rows := firstRows _ _ good
@@ -16957,7 +16509,7 @@ end K0960
 namespace K0961
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1816018 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1816018 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1816018
 theorem rows_verified : PairCheck.shiftedRows 1816018 = rows := firstRows _ _ good
@@ -16966,7 +16518,7 @@ end K0961
 namespace K0962
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 505298 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 505298 exceptional := goodCertificate.checked
 abbrev rows := fastRows 505298
 theorem rows_verified : PairCheck.shiftedRows 505298 = rows := firstRows _ _ good
@@ -16975,7 +16527,7 @@ end K0962
 namespace K0963
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1029586 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1029586 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1029586
 theorem rows_verified : PairCheck.shiftedRows 1029586 = rows := firstRows _ _ good
@@ -16984,7 +16536,7 @@ end K0963
 namespace K0964
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2078162 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2078162 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2078162
 theorem rows_verified : PairCheck.shiftedRows 2078162 = rows := firstRows _ _ good
@@ -16993,7 +16545,7 @@ end K0964
 namespace K0965
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1963474 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1963474 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1963474
 theorem rows_verified : PairCheck.shiftedRows 1963474 = rows := firstRows _ _ good
@@ -17002,7 +16554,7 @@ end K0965
 namespace K0966
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1045970 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1045970 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1045970
 theorem rows_verified : PairCheck.shiftedRows 1045970 = rows := firstRows _ _ good
@@ -17011,7 +16563,7 @@ end K0966
 namespace K0967
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094546 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094546 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094546
 theorem rows_verified : PairCheck.shiftedRows 2094546 = rows := firstRows _ _ good
@@ -17020,7 +16572,7 @@ end K0967
 namespace K0968
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 962002 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 962002 exceptional := goodCertificate.checked
 abbrev rows := fastRows 962002
 theorem rows_verified : PairCheck.shiftedRows 962002 = rows := firstRows _ _ good
@@ -17029,7 +16581,7 @@ end K0968
 namespace K0969
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1682898 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1682898 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1682898
 theorem rows_verified : PairCheck.shiftedRows 1682898 = rows := firstRows _ _ good
@@ -17038,7 +16590,7 @@ end K0969
 namespace K0970
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 896466 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 896466 exceptional := goodCertificate.checked
 abbrev rows := fastRows 896466
 theorem rows_verified : PairCheck.shiftedRows 896466 = rows := firstRows _ _ good
@@ -17047,7 +16599,7 @@ end K0970
 namespace K0971
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 765394 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 765394 exceptional := goodCertificate.checked
 abbrev rows := fastRows 765394
 theorem rows_verified : PairCheck.shiftedRows 765394 = rows := firstRows _ _ good
@@ -17056,7 +16608,7 @@ end K0971
 namespace K0972
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1813970 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1813970 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1813970
 theorem rows_verified : PairCheck.shiftedRows 1813970 = rows := firstRows _ _ good
@@ -17065,7 +16617,7 @@ end K0972
 namespace K0973
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 503250 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 503250 exceptional := goodCertificate.checked
 abbrev rows := fastRows 503250
 theorem rows_verified : PairCheck.shiftedRows 503250 = rows := firstRows _ _ good
@@ -17074,7 +16626,7 @@ end K0973
 namespace K0974
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1027538 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1027538 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1027538
 theorem rows_verified : PairCheck.shiftedRows 1027538 = rows := firstRows _ _ good
@@ -17083,7 +16635,7 @@ end K0974
 namespace K0975
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2076114 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2076114 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2076114
 theorem rows_verified : PairCheck.shiftedRows 2076114 = rows := firstRows _ _ good
@@ -17092,7 +16644,7 @@ end K0975
 namespace K0976
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043922 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043922 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043922
 theorem rows_verified : PairCheck.shiftedRows 1043922 = rows := firstRows _ _ good
@@ -17101,7 +16653,7 @@ end K0976
 namespace K0977
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092498 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092498 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092498
 theorem rows_verified : PairCheck.shiftedRows 2092498 = rows := firstRows _ _ good
@@ -17110,7 +16662,7 @@ end K0977
 namespace K0978
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2022866 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2022866 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2022866
 theorem rows_verified : PairCheck.shiftedRows 2022866 = rows := firstRows _ _ good
@@ -17119,7 +16671,7 @@ end K0978
 namespace K0979
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1957330 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1957330 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1957330
 theorem rows_verified : PairCheck.shiftedRows 1957330 = rows := firstRows _ _ good
@@ -17128,7 +16680,7 @@ end K0979
 namespace K0980
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826258 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826258 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826258
 theorem rows_verified : PairCheck.shiftedRows 1826258 = rows := firstRows _ _ good
@@ -17137,7 +16689,7 @@ end K0980
 namespace K0981
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039826 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039826 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039826
 theorem rows_verified : PairCheck.shiftedRows 1039826 = rows := firstRows _ _ good
@@ -17146,7 +16698,7 @@ end K0981
 namespace K0982
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088402 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088402 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088402
 theorem rows_verified : PairCheck.shiftedRows 2088402 = rows := firstRows _ _ good
@@ -17155,7 +16707,7 @@ end K0982
 namespace K0983
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 900562 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 900562 exceptional := goodCertificate.checked
 abbrev rows := fastRows 900562
 theorem rows_verified : PairCheck.shiftedRows 900562 = rows := firstRows _ _ good
@@ -17164,7 +16716,7 @@ end K0983
 namespace K0984
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 769490 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 769490 exceptional := goodCertificate.checked
 abbrev rows := fastRows 769490
 theorem rows_verified : PairCheck.shiftedRows 769490 = rows := firstRows _ _ good
@@ -17173,7 +16725,7 @@ end K0984
 namespace K0985
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555922 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555922 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555922
 theorem rows_verified : PairCheck.shiftedRows 1555922 = rows := firstRows _ _ good
@@ -17182,7 +16734,7 @@ end K0985
 namespace K0986
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031634 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031634 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031634
 theorem rows_verified : PairCheck.shiftedRows 1031634 = rows := firstRows _ _ good
@@ -17191,7 +16743,7 @@ end K0986
 namespace K0987
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080210 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080210 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080210
 theorem rows_verified : PairCheck.shiftedRows 2080210 = rows := firstRows _ _ good
@@ -17200,7 +16752,7 @@ end K0987
 namespace K0988
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096594 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096594 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096594
 theorem rows_verified : PairCheck.shiftedRows 2096594 = rows := firstRows _ _ good
@@ -17209,7 +16761,7 @@ end K0988
 namespace K0989
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818578 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818578 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818578
 theorem rows_verified : PairCheck.shiftedRows 1818578 = rows := firstRows _ _ good
@@ -17218,7 +16770,7 @@ end K0989
 namespace K0990
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032146 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032146 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032146
 theorem rows_verified : PairCheck.shiftedRows 1032146 = rows := firstRows _ _ good
@@ -17227,7 +16779,7 @@ end K0990
 namespace K0991
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080722 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080722 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080722
 theorem rows_verified : PairCheck.shiftedRows 2080722 = rows := firstRows _ _ good
@@ -17236,7 +16788,7 @@ end K0991
 namespace K0992
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097106 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097106 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097106
 theorem rows_verified : PairCheck.shiftedRows 2097106 = rows := firstRows _ _ good
@@ -17245,7 +16797,7 @@ end K0992
 namespace K0993
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2029418 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2029418 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2029418
 theorem rows_verified : PairCheck.shiftedRows 2029418 = rows := firstRows _ _ good
@@ -17254,7 +16806,7 @@ end K0993
 namespace K0994
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1046378 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1046378 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1046378
 theorem rows_verified : PairCheck.shiftedRows 1046378 = rows := firstRows _ _ good
@@ -17263,7 +16815,7 @@ end K0994
 namespace K0995
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094954 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094954 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094954
 theorem rows_verified : PairCheck.shiftedRows 2094954 = rows := firstRows _ _ good
@@ -17272,7 +16824,7 @@ end K0995
 namespace K0996
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1556330 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1556330 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1556330
 theorem rows_verified : PairCheck.shiftedRows 1556330 = rows := firstRows _ _ good
@@ -17281,7 +16833,7 @@ end K0996
 namespace K0997
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032042 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032042 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032042
 theorem rows_verified : PairCheck.shiftedRows 1032042 = rows := firstRows _ _ good
@@ -17290,7 +16842,7 @@ end K0997
 namespace K0998
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080618 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080618 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080618
 theorem rows_verified : PairCheck.shiftedRows 2080618 = rows := firstRows _ _ good
@@ -17299,7 +16851,7 @@ end K0998
 namespace K0999
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097002 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097002 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097002
 theorem rows_verified : PairCheck.shiftedRows 2097002 = rows := firstRows _ _ good
@@ -17308,7 +16860,7 @@ end K0999
 namespace K1000
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088426 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088426 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088426
 theorem rows_verified : PairCheck.shiftedRows 2088426 = rows := firstRows _ _ good
@@ -17317,7 +16869,7 @@ end K1000
 namespace K1001
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818090 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818090 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818090
 theorem rows_verified : PairCheck.shiftedRows 1818090 = rows := firstRows _ _ good
@@ -17326,7 +16878,7 @@ end K1001
 namespace K1002
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555946 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555946 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555946
 theorem rows_verified : PairCheck.shiftedRows 1555946 = rows := firstRows _ _ good
@@ -17335,7 +16887,7 @@ end K1002
 namespace K1003
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031658 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031658 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031658
 theorem rows_verified : PairCheck.shiftedRows 1031658 = rows := firstRows _ _ good
@@ -17344,7 +16896,7 @@ end K1003
 namespace K1004
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080234 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080234 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080234
 theorem rows_verified : PairCheck.shiftedRows 2080234 = rows := firstRows _ _ good
@@ -17353,7 +16905,7 @@ end K1004
 namespace K1005
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096618 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096618 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096618
 theorem rows_verified : PairCheck.shiftedRows 2096618 = rows := firstRows _ _ good
@@ -17362,7 +16914,7 @@ end K1005
 namespace K1006
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097130 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097130 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097130
 theorem rows_verified : PairCheck.shiftedRows 2097130 = rows := firstRows _ _ good
@@ -17371,7 +16923,7 @@ end K1006
 namespace K1007
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1949082 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1949082 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1949082
 theorem rows_verified : PairCheck.shiftedRows 1949082 = rows := firstRows _ _ good
@@ -17380,7 +16932,7 @@ end K1007
 namespace K1008
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818010 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818010 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818010
 theorem rows_verified : PairCheck.shiftedRows 1818010 = rows := firstRows _ _ good
@@ -17389,7 +16941,7 @@ end K1008
 namespace K1009
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 507290 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 507290 exceptional := goodCertificate.checked
 abbrev rows := fastRows 507290
 theorem rows_verified : PairCheck.shiftedRows 507290 = rows := firstRows _ _ good
@@ -17398,7 +16950,7 @@ end K1009
 namespace K1010
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1555866 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1555866 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1555866
 theorem rows_verified : PairCheck.shiftedRows 1555866 = rows := firstRows _ _ good
@@ -17407,7 +16959,7 @@ end K1010
 namespace K1011
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031578 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031578 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031578
 theorem rows_verified : PairCheck.shiftedRows 1031578 = rows := firstRows _ _ good
@@ -17416,7 +16968,7 @@ end K1011
 namespace K1012
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080154 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080154 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080154
 theorem rows_verified : PairCheck.shiftedRows 2080154 = rows := firstRows _ _ good
@@ -17425,7 +16977,7 @@ end K1012
 namespace K1013
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1047962 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1047962 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1047962
 theorem rows_verified : PairCheck.shiftedRows 1047962 = rows := firstRows _ _ good
@@ -17434,7 +16986,7 @@ end K1013
 namespace K1014
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096538 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096538 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096538
 theorem rows_verified : PairCheck.shiftedRows 2096538 = rows := firstRows _ _ good
@@ -17443,7 +16995,7 @@ end K1014
 namespace K1015
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 899546 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 899546 exceptional := goodCertificate.checked
 abbrev rows := fastRows 899546
 theorem rows_verified : PairCheck.shiftedRows 899546 = rows := firstRows _ _ good
@@ -17452,7 +17004,7 @@ end K1015
 namespace K1016
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 768474 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 768474 exceptional := goodCertificate.checked
 abbrev rows := fastRows 768474
 theorem rows_verified : PairCheck.shiftedRows 768474 = rows := firstRows _ _ good
@@ -17461,7 +17013,7 @@ end K1016
 namespace K1017
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 506330 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 506330 exceptional := goodCertificate.checked
 abbrev rows := fastRows 506330
 theorem rows_verified : PairCheck.shiftedRows 506330 = rows := firstRows _ _ good
@@ -17470,7 +17022,7 @@ end K1017
 namespace K1018
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1030618 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1030618 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1030618
 theorem rows_verified : PairCheck.shiftedRows 1030618 = rows := firstRows _ _ good
@@ -17479,7 +17031,7 @@ end K1018
 namespace K1019
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2079194 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2079194 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2079194
 theorem rows_verified : PairCheck.shiftedRows 2079194 = rows := firstRows _ _ good
@@ -17488,7 +17040,7 @@ end K1019
 namespace K1020
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1961434 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1961434 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1961434
 theorem rows_verified : PairCheck.shiftedRows 1961434 = rows := firstRows _ _ good
@@ -17497,7 +17049,7 @@ end K1020
 namespace K1021
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1043930 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1043930 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1043930
 theorem rows_verified : PairCheck.shiftedRows 1043930 = rows := firstRows _ _ good
@@ -17506,7 +17058,7 @@ end K1021
 namespace K1022
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2092506 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2092506 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2092506
 theorem rows_verified : PairCheck.shiftedRows 2092506 = rows := firstRows _ _ good
@@ -17515,7 +17067,7 @@ end K1022
 namespace K1023
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 998874 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 998874 exceptional := goodCertificate.checked
 abbrev rows := fastRows 998874
 theorem rows_verified : PairCheck.shiftedRows 998874 = rows := firstRows _ _ good
@@ -17524,7 +17076,7 @@ end K1023
 namespace K1024
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818074 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818074 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818074
 theorem rows_verified : PairCheck.shiftedRows 1818074 = rows := firstRows _ _ good
@@ -17533,7 +17085,7 @@ end K1024
 namespace K1025
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1031642 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1031642 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1031642
 theorem rows_verified : PairCheck.shiftedRows 1031642 = rows := firstRows _ _ good
@@ -17542,7 +17094,7 @@ end K1025
 namespace K1026
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080218 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080218 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080218
 theorem rows_verified : PairCheck.shiftedRows 2080218 = rows := firstRows _ _ good
@@ -17551,7 +17103,7 @@ end K1026
 namespace K1027
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096602 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096602 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096602
 theorem rows_verified : PairCheck.shiftedRows 2096602 = rows := firstRows _ _ good
@@ -17560,7 +17112,7 @@ end K1027
 namespace K1028
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1818586 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1818586 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1818586
 theorem rows_verified : PairCheck.shiftedRows 1818586 = rows := firstRows _ _ good
@@ -17569,7 +17121,7 @@ end K1028
 namespace K1029
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032154 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032154 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032154
 theorem rows_verified : PairCheck.shiftedRows 1032154 = rows := firstRows _ _ good
@@ -17578,7 +17130,7 @@ end K1029
 namespace K1030
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080730 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080730 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080730
 theorem rows_verified : PairCheck.shiftedRows 2080730 = rows := firstRows _ _ good
@@ -17587,7 +17139,7 @@ end K1030
 namespace K1031
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097114 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097114 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097114
 theorem rows_verified : PairCheck.shiftedRows 2097114 = rows := firstRows _ _ good
@@ -17596,7 +17148,7 @@ end K1031
 namespace K1032
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097146 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097146 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097146
 theorem rows_verified : PairCheck.shiftedRows 2097146 = rows := firstRows _ _ good
@@ -17605,7 +17157,7 @@ end K1032
 namespace K1033
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2094558 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2094558 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2094558
 theorem rows_verified : PairCheck.shiftedRows 2094558 = rows := firstRows _ _ good
@@ -17614,7 +17166,7 @@ end K1033
 namespace K1034
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2022878 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2022878 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2022878
 theorem rows_verified : PairCheck.shiftedRows 2022878 = rows := firstRows _ _ good
@@ -17623,7 +17175,7 @@ end K1034
 namespace K1035
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1826270 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1826270 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1826270
 theorem rows_verified : PairCheck.shiftedRows 1826270 = rows := firstRows _ _ good
@@ -17632,7 +17184,7 @@ end K1035
 namespace K1036
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1039838 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1039838 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1039838
 theorem rows_verified : PairCheck.shiftedRows 1039838 = rows := firstRows _ _ good
@@ -17641,7 +17193,7 @@ end K1036
 namespace K1037
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2088414 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2088414 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2088414
 theorem rows_verified : PairCheck.shiftedRows 2088414 = rows := firstRows _ _ good
@@ -17650,7 +17202,7 @@ end K1037
 namespace K1038
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2096606 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2096606 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2096606
 theorem rows_verified : PairCheck.shiftedRows 2096606 = rows := firstRows _ _ good
@@ -17659,7 +17211,7 @@ end K1038
 namespace K1039
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 1032158 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 1032158 exceptional := goodCertificate.checked
 abbrev rows := fastRows 1032158
 theorem rows_verified : PairCheck.shiftedRows 1032158 = rows := firstRows _ _ good
@@ -17668,7 +17220,7 @@ end K1039
 namespace K1040
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2080734 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2080734 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2080734
 theorem rows_verified : PairCheck.shiftedRows 2080734 = rows := firstRows _ _ good
@@ -17677,7 +17229,7 @@ end K1040
 namespace K1041
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097118 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097118 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097118
 theorem rows_verified : PairCheck.shiftedRows 2097118 = rows := firstRows _ _ good
@@ -17686,7 +17238,7 @@ end K1041
 namespace K1042
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097150 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097150 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097150
 theorem rows_verified : PairCheck.shiftedRows 2097150 = rows := firstRows _ _ good
@@ -17695,7 +17247,7 @@ end K1042
 namespace K1043
 def exceptional := partners (packedPairs [])
 private def goodCertificate : Resolvent.FiniteCertificate (initialScreen 2097151 exceptional) :=
-  ⟨Resolvent.Tile.initial_of_simd (by decide +kernel)⟩
+  ⟨by decide +kernel⟩
 theorem good : initialScreen 2097151 exceptional := goodCertificate.checked
 abbrev rows := fastRows 2097151
 theorem rows_verified : PairCheck.shiftedRows 2097151 = rows := firstRows _ _ good
